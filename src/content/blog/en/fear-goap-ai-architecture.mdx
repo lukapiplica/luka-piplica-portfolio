@@ -1,0 +1,323 @@
+---
+title: "Why the AI in F.E.A.R. (2005) Still Outsmarts Modern Shooters"
+description: "Inside F.E.A.R. (2005) AI: world state, goals, actions, and A* search over action space, and why GOAP still beats brittle state machines."
+publishedAt: "2026-12-11"
+author: "Luka Piplica"
+tags: ["game-ai", "goap", "ai-planning", "a-star", "game-architecture", "game-engineering"]
+featured: true
+locale: en
+image: "../../../assets/blog/fear-goap/featured.webp"
+imageAlt: "Dark-mode promotional artwork of Alma Wade surrounded by a glowing golden-orange aura from F.E.A.R."
+---
+
+import { Alert } from '@/components/ui/feedback/Alert';
+import CodeBlock from '../../../components/ui/content/CodeBlock/CodeBlock.astro';
+
+## 1. Introduction: The Modern Game AI Paradox
+
+A current-generation shooter can render sub-pixel specular highlights on wet asphalt, ray-trace a muzzle flash across a room, and motion-capture every reload animation. Then an enemy runs to a cover point, plays its "peek" animation exactly as it did forty seconds ago, and stays there until you throw a grenade at it.
+
+The gap is not a budget problem. It is an architecture problem. Visual fidelity scales with hardware and art headcount. Believable tactical behavior scales with how the decision-making system handles *situations nobody authored*.
+
+*F.E.A.R.* (Monolith Productions, 2005) is still the usual reference point because of one design decision: the AI does not store *what to do in each situation*. It stores *what the world must look like for an action to be legal*, *what the world looks like afterwards*, and *what the agent currently wants*. A planner then searches for a sequence connecting the two at runtime. This was Jeff Orkin's Goal-Oriented Action Planning (GOAP) system, and it ran on 2005 PC hardware (and later seventh-generation consoles).
+
+This post walks through how that system works at runtime, where the popular narrative about it is wrong, and what it costs.
+
+<Alert variant="warning">
+**Common misconception.** GOAP is not machine learning. There is no training data, no neural network, and no learned policy. It is classical symbolic planning (a descendant of STRIPS) with a heuristic graph search. Every behavior it produces is fully determined by the authored actions, goals, costs, and the current world state. That determinism is exactly why it is debuggable.
+</Alert>
+
+---
+
+## 2. FSM vs. GOAP: Moving Beyond Rigid State Transitions
+
+### 2.1 Finite state machines and their failure mode
+
+The default architecture for shooter AI is a finite state machine: a set of named states and an explicit transition table.
+
+| State | Entry condition | Exit transitions |
+|---|---|---|
+| `Idle` | Spawn / lost target for N seconds | -> `Alert` on noise or sight |
+| `Alert` | Heard something | -> `Attack` on visual, -> `Idle` on timeout |
+| `Attack` | Has line of sight | -> `Flee` on low health, -> `Alert` on lost LOS |
+| `Flee` | Health below threshold | -> `Idle` after N seconds |
+
+This is easy to author and easy to read with four states. It degrades quickly:
+
+- **Transition growth.** Each new state potentially needs edges to and from every existing state. Adding `TakeCover`, `Reload`, `Flank`, and `Suppress` takes you from 4 states to 8 and from a handful of edges to dozens. The number of *interactions* the designer must reason about grows roughly quadratically.
+- **Unhandled edge cases.** What happens if the agent is in `Flee`, its path is blocked by a closing door, and the player is in line of sight? If nobody wrote that edge, the agent stalls or oscillates between two states on alternating frames.
+- **Context lives in the graph.** "Reload only if not under fire and cover is available" has to be encoded as a transition guard in every state from which reloading is possible. The same rule is duplicated, and the copies drift.
+- **Authoring by room.** To get flanking, designers script it per encounter. It works in that room and nowhere else.
+
+### 2.2 GOAP: from *how* to *what*
+
+GOAP changes the question the agent asks. An FSM asks *"I'm in state X and event Y happened; which state do I go to?"* GOAP asks *"I want the world to satisfy condition G; which sequence of available actions gets me there from here?"*
+
+| | FSM | GOAP |
+|---|---|---|
+| Behavior defined by | Transition graph | Goals + action preconditions/effects |
+| Sequencing decided | At authoring time | At runtime, by search |
+| Adding a behavior | Add node + edges to related nodes | Add one action with preconditions and effects |
+| Failure handling | Needs an explicit edge | Plan invalidated, replan |
+| Debug artifact | State trace | Plan trace (goal, chosen actions, costs) |
+
+![Split technical comparison diagram contrasting a five-state finite state machine with dense transition arrows on the left against a Goal-Oriented Action Planning sequence from current state to goal on the right](../../../assets/blog/fear-goap/1.webp)
+*Figure 1: Left, an FSM with hand-wired transitions and unhandled edges. Right, GOAP deriving a plan from current state to goal at runtime.*
+
+<Alert variant="info">
+A detail that surprises people: *F.E.A.R.* still used a finite state machine. Orkin's GDC 2006 talk, *Three States and a Plan*, describes an FSM with only **three** states (`Goto`, `Animate`, `UseSmartObject`) that executes whatever the planner produces. The FSM did not disappear; it shrank to a tiny, generic executor, and the decision logic moved into the planner.
+</Alert>
+
+---
+
+## 3. Anatomy of GOAP in *F.E.A.R.*
+
+Three data structures carry the whole system.
+
+![Architectural flow diagram of the per-agent GOAP pipeline showing Sensors feeding World State and Goal Selector into an A* Planner backed by an Action Library, outputting a Plan Queue to a minimal three-state Executor FSM and Game World, with a replan feedback loop](../../../assets/blog/fear-goap/2.webp)
+*Figure 2: Per-agent GOAP pipeline. Sensors write world state, a goal is selected, the planner produces an action sequence, and a minimal executor runs it.*
+
+### 3.1 World State
+
+The world state is the agent's *symbolic* view of the situation: a set of facts, each an attribute with a small value (typically boolean or enum). In Orkin's design it is a compact, fixed-size array of attribute/value pairs, which keeps copying and comparing states cheap enough to do thousands of times during a search.
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="world_state.hpp"
+  code={`enum class Key : uint8_t {
+  WeaponLoaded, AtCover, CoverAvailable, TargetVisible,
+  TargetDead, UnderFire, InFormation, FlankRouteOpen, Armed,
+  KEY_COUNT
+};
+
+struct Fact { Key key; uint8_t value; };      // value: bool or small enum
+
+struct WorldState {
+  uint8_t v[(int)Key::KEY_COUNT];             // fixed size: cheap to copy
+  bool satisfies(const WorldState& goal, uint64_t careMask) const {
+    for (int i = 0; i < (int)Key::KEY_COUNT; ++i)
+      if ((careMask >> i) & 1 && v[i] != goal.v[i]) return false;
+    return true;
+  }
+};`}
+/>
+
+Two design points matter here:
+
+1. **The state is an abstraction, not a mirror of the game world.** Raycasts, navmesh queries, and squad data are *sensors* that periodically write into these symbols. The planner never raycasts. That is what makes searching it tractable.
+2. **A goal is a partial assignment.** A goal like `TargetDead = true` does not care about anything else. Only the keys the goal mentions need to match, which is what the `careMask` above represents.
+
+### 3.2 Goals
+
+Each goal is a desired world state plus a **relevance** function that returns a score from current context. Typical goals for a soldier: `KillTarget`, `Patrol`, `Dodge`, `TakeCover`, `Investigate`, `Reload`.
+
+At runtime the goal set is evaluated continuously and the most relevant goal wins. `Patrol` returns a low constant. `TakeCover` rises when `UnderFire` is set and `AtCover` is not. `KillTarget` rises when a target is known. Priorities therefore *shift with context* without any explicit transition between them. If the planner cannot find a plan for the top goal, the system falls through to the next most relevant one.
+
+### 3.3 Actions
+
+An action is a small, self-contained unit with four parts:
+
+| Part | Meaning | Example: `AttackFromCover` |
+|---|---|---|
+| **Preconditions** | World state that must hold to execute | `AtCover = true`, `WeaponLoaded = true`, `TargetVisible = true` |
+| **Effects** | Changes to world state on completion | `TargetDead = true` |
+| **Cost** | Scalar used by the search | low if already in position |
+| **Runtime behavior** | What the executor actually does | play animation, fire weapon |
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="actions.hpp"
+  code={`struct Action {
+  const char* name;
+  WorldState  pre;   uint64_t preMask;    // must be true to run
+  WorldState  eff;   uint64_t effMask;    // what becomes true
+  float       baseCost;
+  virtual float cost(const Context& c) const { return baseCost; }
+  virtual bool  contextValid(const Context& c) const { return true; }
+};
+
+// Reload:           pre: { Armed }                  eff: { WeaponLoaded }
+// GotoCover:        pre: { CoverAvailable }         eff: { AtCover }
+// AttackFromCover:  pre: { AtCover, WeaponLoaded }  eff: { TargetDead }
+// FlipTableCover:   pre: { TableNearby }            eff: { AtCover }   // smart object
+// SuppressFire:     pre: { WeaponLoaded }           eff: { TargetSuppressed }`}
+/>
+
+Note that `FlipTableCover` and `GotoCover` have **the same effect**. The planner does not care which one it uses; it picks by cost and by whether the preconditions are currently satisfiable. That is how tipping a table over becomes a first-class tactical option rather than a scripted moment.
+
+### 3.4 Decoupling and cost
+
+No action references another action. There is no `Reload -> GotoCover` edge anywhere. Actions only reference *world-state symbols*, and sequencing falls out of whichever effects satisfy whichever preconditions.
+
+Consequences:
+
+- **Modularity.** A designer adds `ThrowGrenade` with `pre: {HasGrenade, TargetVisible}` and `eff: {TargetFlushed}`. No existing action is edited. Any plan that benefits from it will now use it.
+- **Per-archetype behavior from one pool.** Different enemy types are just different *subsets* of the same action library. Remove `FlipTableCover` from a heavy trooper and it never uses tables.
+- **Cost as a tuning knob.** Cost steers the planner among valid alternatives. In the shipped game most costs were authored constants; a system can also make costs *dynamic*, for example `GotoCover::cost = pathDistance(cover) * (1 + threatAtCover)`, so that the cheap option changes as the fight changes.
+
+<Alert variant="info">
+Cost does not only choose between equals. Setting `Flank` slightly cheaper than `AdvanceFrontal` when a flank route is open makes flanking the *default* without a single flank-specific rule. Tuning behavior this way is closer to tuning weights than writing logic.
+</Alert>
+
+---
+
+## 4. A* Search Through Action Space
+
+### 4.1 What the search graph actually is
+
+When people hear "A* in game AI" they think of waypoints on a navigation mesh. GOAP uses the same algorithm over a completely different graph:
+
+| | Navigation A* | Planning A* |
+|---|---|---|
+| Node | Position on navmesh | World state |
+| Edge | Walkable connection | Action (applicable if preconditions hold) |
+| Edge cost | Distance / terrain | Action cost |
+| Goal test | Reached target position | State satisfies goal |
+| Heuristic | Euclidean distance | Count of unsatisfied goal facts |
+
+The algorithm is identical: maintain an open set ordered by `f = g + h`, expand the best node, repeat. Only the node and edge definitions change (Hart, Nilsson & Raphael, 1968).
+
+### 4.2 Regressive search
+
+Planning can run forward (from the current state, apply actions that are legal) or **backward** (from the goal, find actions whose *effects* satisfy unsatisfied goal facts, then replace those facts with the action's *preconditions*). Orkin's formulation searches backward, from the goal toward the current world state. Intuitively, backward search has a small branching factor because only actions that contribute to a still-unsatisfied fact are considered.
+
+A worked trace for goal `TargetDead = true`, starting from `{AtCover=false, WeaponLoaded=false, Armed=true, CoverAvailable=true}`:
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="plan_trace.txt"
+  code={`unsatisfied: { TargetDead }
+  <- AttackFromCover  (eff: TargetDead)
+     new unsatisfied: { AtCover, WeaponLoaded, TargetVisible }
+
+  <- GotoCover        (eff: AtCover)          cost 3.0
+     new unsatisfied: { WeaponLoaded, TargetVisible, CoverAvailable }
+  <- Reload           (eff: WeaponLoaded)     cost 1.5
+     new unsatisfied: { TargetVisible, CoverAvailable, Armed }
+
+  all remaining facts already true in current state  -> goal test passes
+
+plan (execution order): Reload -> GotoCover -> AttackFromCover
+total cost: 1.5 + 3.0 + AttackFromCover.cost`}
+/>
+
+![Backward search diagram reading right to left from Goal TargetDead through unsatisfied world-state subgoals using GotoCover and Reload to a green matching start state, with a pruned FlipTableCover branch and amber chosen path](../../../assets/blog/fear-goap/3.webp)
+*Figure 3: Regressive A\* search from the goal. Nodes are sets of unsatisfied facts, edges are actions; the cheapest valid path is highlighted.*
+
+If `CoverAvailable` were false, `GotoCover` would be illegal, the search would try `FlipTableCover` or give up on this branch, and if everything failed, the goal selector would fall back to the next-most-relevant goal.
+
+### 4.3 Execution and replanning
+
+The plan is not a commitment. Each update the executor checks that the *current* action's preconditions still hold and that the world has not invalidated later steps. If the player kills the cover table's occupant, the door is blocked, or the weapon is knocked away, the plan is discarded and a new one is requested. This is where GOAP's robustness over FSMs comes from: an unanticipated situation is not an unhandled transition, it is just a new planning problem.
+
+### 4.4 Emergent squad behavior, and what is really going on
+
+The famous "they coordinate" effect has two ingredients, and it is worth being precise about them.
+
+1. **Individual planners** that each solve their own problem.
+2. **A squad-level layer** that shares tactical information and assigns goals or roles (for example, designating who advances, who suppresses, who flanks) using slot-style assignment around the player's position.
+
+The agents do not negotiate with one another. The squad layer hands each a *goal*; each agent plans its own way to it using its own world state and costs.
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="squad.cpp"
+  code={`// Squad layer: runs at low frequency, writes goals, not action sequences
+void Squad::assignRoles(const ThreatInfo& t) {
+  auto ranked = rankBySuitability(members, t.position);   // distance, LOS, ammo
+  ranked[0].setGoal(Goal::SuppressTarget);                // pins the player
+  ranked[1].setGoal(Goal::FlankTarget);                   // wants: FlankPositionReached
+  for (auto i = 2; i < ranked.size(); ++i)
+    ranked[i].setGoal(Goal::KillTarget);                  // default pressure
+}
+
+// Agent 0 plan: [Reload] -> [FlipTableCover] -> [SuppressFire]
+// Agent 1 plan: [GotoFlankRoute] -> [MoveAlongRoute] -> [AttackFromCover]
+// Agent 2 plan: [GotoCover] -> [AttackFromCover]
+//
+// No encounter script. The same assignRoles() runs in a warehouse,
+// a corridor, or an office. The room supplies different facts
+// (tables, routes, cover); the plans differ accordingly.`}
+/>
+
+![Top-down tactical floor plan showing a squad layer assigning Suppress, Flank, and Kill goals to three agents with independent action plans around a flipped table, flank route, and cover against the player](../../../assets/blog/fear-goap/4.webp)
+*Figure 4: Squad coordination. One role assignment, three independently planned behaviors; the table flip, the flank route, and the cover choice come from room data, not scripts.*
+
+<Alert variant="warning">
+**Another misconception.** The radio chatter ("He's flanking!", "Cover me!") reads like agents talking to each other and planning together. It is not. The dialogue is a narration layer that announces goals and plan steps so the *player* can read the situation. It is excellent design because it makes the symbolic system legible, but the coordination itself comes from role assignment plus per-agent planning.
+</Alert>
+
+---
+
+## 5. Architectural Trade-offs & Why It Still Matters
+
+### 5.1 Costs of GOAP
+
+| Concern | What goes wrong | Typical mitigation |
+|---|---|---|
+| **Planning overhead** | Search time grows with branching factor and plan depth; spikes can blow the frame budget | Small symbolic state, cap plan length, time-slice planning across frames, cache plans |
+| **Heuristic quality** | A weak heuristic expands many nodes; an inadmissible one returns suboptimal plans | Count unsatisfied facts; tune costs rather than the heuristic |
+| **Authoring quality** | One sloppy precondition or missing effect yields plans that look absurd | Strict naming of symbols, review of every action against the symbol set, unit tests on plans |
+| **Debugging emergence** | "Why did he do that?" has no single line of code as an answer | Log goal, plan, costs, and world state per replan; visualize plans in-engine |
+| **Replanning thrash** | Noisy sensors flip facts back and forth, so agents keep changing plans | Hysteresis on sensors, minimum commitment time per plan |
+| **Predictability for designers** | Hard to guarantee a *specific* beat | Use scripted behavior or squad-level directives where authorship matters |
+
+### 5.2 Why studios pair GOAP with other structures
+
+- **Behavior trees** are better when behavior is mostly *authored sequences with conditions* and designers need to see and tweak the flow. Many teams use a BT for moment-to-moment execution and a planner (or utility system) for high-level goal choice.
+- **Hierarchical Task Networks (HTN)** replace blind search with authored decompositions of compound tasks into subtasks. They constrain the search space, which makes plans more predictable and cheaper, at the price of more hand-authored structure. *Killzone 2* is the best-known shipped example.
+- **Utility AI** handles continuous scoring of options well, and slots naturally into the GOAP goal-relevance step.
+
+These are not competitors so much as different points on the authored-versus-searched spectrum.
+
+### 5.3 The takeaway
+
+The lasting lesson of *F.E.A.R.* is not "use GOAP". It is a set of principles that apply to any system operating in a dynamic environment:
+
+1. **Declare goals, not procedures.** State what must be true, and let the system find a route.
+2. **Decouple units of behavior.** Components that communicate only through shared state can be added, removed, and recombined without touching each other.
+3. **Search beats enumeration.** A planner handles the combination you did not write down; a state graph handles only the ones you did.
+4. **Keep the executor dumb.** Three FSM states were enough because intelligence lived in the planner.
+5. **Make the reasoning legible.** Surfacing plan intent to the player (and to developers via traces) turns hidden logic into a visible feature.
+
+Modern shooters mostly have better animation, better navmeshes, and more content. What they often lack is an architecture that treats an unexpected situation as a normal planning input. That, not graphics, is why a 2005 corridor fight can still feel smarter.
+
+---
+
+## References & Further Reading
+
+- **Jeff Orkin (GDC 2006).** <a href="https://www.gamedevs.org/uploads/three-states-plan-ai-of-fear.pdf" target="_blank" rel="noopener noreferrer">*Three States and a Plan: The A.I. of F.E.A.R.*</a>. The primary source for the three-state executor, goal and action structure, and planner integration.
+- **Jeff Orkin.** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Goal-Oriented Action Planning (GOAP) resource page*</a>. Collected papers, slides, and articles on GOAP in *F.E.A.R.* and later projects.
+- **Jeff Orkin (2004).** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Symbolic Representation of Game World State: Toward Real-Time Planning in Games*</a>. AAAI Challenges in Game AI workshop; the argument for compact symbolic world state.
+- **Jeff Orkin (2003).** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Applying Goal-Oriented Action Planning to Games*</a>. In *AI Game Programming Wisdom 2*, Charles River Media; covers the planner design and the squad layer.
+- **Hart, Nilsson & Raphael (1968).** <a href="https://doi.org/10.1109/TSSC.1968.300136" target="_blank" rel="noopener noreferrer">*A Formal Basis for the Heuristic Determination of Minimum Cost Paths*</a>. The original A* paper, IEEE Transactions on Systems Science and Cybernetics.
+- **Fikes & Nilsson (1971).** <a href="https://doi.org/10.1016/0004-3702(71)90010-5" target="_blank" rel="noopener noreferrer">*STRIPS: A New Approach to the Application of Theorem Proving to Problem Solving*</a>. Origin of the precondition/effect action model GOAP inherits.
+- **Erol, Hendler & Nau (1994).** <a href="https://aaai.org/papers/01123-aaai94-173-htn-planning-complexity-and-expressivity/" target="_blank" rel="noopener noreferrer">*HTN Planning: Complexity and Expressivity*</a>. AAAI-94 Proceedings; formal background for hierarchical task network planning.
+- **Champandard, Straatman & Verweij (2009).** <a href="https://www.guerrilla-games.com/read/killzone-2-multiplayer-bots" target="_blank" rel="noopener noreferrer">*Killzone 2 Multiplayer Bots*</a>. Game AI Conference / Guerrilla Games; how Guerrilla applied Hierarchical Task Network (HTN) planning in a shipped shooter.
+- **Isla (2005).** <a href="https://www.gdcvault.com/" target="_blank" rel="noopener noreferrer">*Handling Complexity in the Halo 2 AI*</a>. GDC; the behavior-tree counterpoint from the same era. Search the GDC Vault for the talk.
+
+---
+
+## Technical Glossary
+
+| Term | Definition |
+|---|---|
+| **A\* search** | Best-first graph search ordering nodes by `f = g + h` (cost so far plus heuristic estimate to goal). |
+| **Action** | Atomic behavior defined by preconditions, effects, and a cost. |
+| **Behavior tree (BT)** | Tree of control and task nodes evaluated each tick to select behavior; favors authored sequences. |
+| **Branching factor** | Average number of successors per search node; the main driver of planning cost. |
+| **Cost** | Scalar weight on an action that steers the planner among valid alternatives. |
+| **Effect** | Change an action makes to world state when it completes. |
+| **FSM (finite state machine)** | Model with a fixed set of states and explicit transitions between them. |
+| **GOAP** | Goal-Oriented Action Planning: choosing a goal, then searching for an action sequence that achieves it. |
+| **Goal** | Partial assignment of world-state facts the agent wants to be true, with a relevance score. |
+| **Heuristic** | Estimate of remaining cost to the goal used to focus search. |
+| **HTN** | Hierarchical Task Network: planning by decomposing compound tasks into subtasks via authored methods. |
+| **Precondition** | World-state condition that must hold before an action may execute. |
+| **Regressive search** | Planning backward from the goal by replacing unsatisfied facts with the preconditions of actions that achieve them. |
+| **Relevance** | Context-dependent score that determines which goal is currently pursued. |
+| **Replanning** | Discarding a plan and searching again when execution invalidates it. |
+| **Smart object** | World object that carries the animation and logic for how agents interact with it (for example, a tippable table). |
+| **STRIPS** | 1971 planning formalism using preconditions and effects; the ancestor of GOAP's action model. |
+| **Utility AI** | Decision approach that scores options with continuous functions and picks the highest. |
+| **World state** | Compact symbolic set of facts representing an agent's current view of the situation. |

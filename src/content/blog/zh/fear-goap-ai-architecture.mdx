@@ -1,0 +1,323 @@
+---
+title: "为什么《F.E.A.R.》（2005年）的AI至今仍比现代射击游戏更聪明"
+description: "剖析《F.E.A.R.》（2005年）AI：世界状态、目标、动作与动作空间上的A*搜索，以及GOAP为何依然胜过脆弱的状态机。"
+publishedAt: "2026-12-11"
+author: "Luka Piplica"
+tags: ["game-ai", "goap", "ai-planning", "a-star", "game-architecture", "game-engineering"]
+featured: true
+locale: zh
+image: "../../../assets/blog/fear-goap/featured.webp"
+imageAlt: "《F.E.A.R.》暗色模式宣传艺术图，阿尔玛·韦德被发光的金橙色光环环绕"
+---
+
+import { Alert } from '@/components/ui/feedback/Alert';
+import CodeBlock from '../../../components/ui/content/CodeBlock/CodeBlock.astro';
+
+## 1. 引言：现代游戏AI的悖论
+
+当代射击游戏可以在潮湿的沥青路面上渲染亚像素级的高光反射，用光线追踪让枪口焰火照亮整间屋子，并通过动作捕捉录制每一次装弹动画。随后，敌人跑向掩体点，播放与四十秒前完全一样的“探头（peek）”动画，然后一直待在那里，直到你朝它扔一颗手榴弹。
+
+这种差距不是预算问题，而是架构问题。视觉保真度随硬件性能和美术团队规模扩展；可信的战术行为则随决策系统如何应对*无人预先编写的情境*而扩展。
+
+《F.E.A.R.》（Monolith Productions，2005年）至今仍是常见的参照基准，源于一个设计决策：AI并不存储*在每种情况下该做什么*，而是存储*某个动作合法时世界必须呈现的状态*、*动作完成后的世界状态*，以及*智能体当前想要什么*。随后，规划器会在运行时搜索一条连接这两者的序列。这就是 Jeff Orkin 的目标导向行动规划（Goal-Oriented Action Planning，GOAP）系统，它在 2005 年的 PC 硬件（以及后来的第七世代主机）上运行。
+
+本文将梳理该系统在运行时的工作方式、流行说法中的误区，以及它带来的代价。
+
+<Alert variant="warning">
+**常见误区。** GOAP 不是机器学习。它没有训练数据，没有神经网络，也没有学习得到的策略。它是带有启发式图搜索的经典符号规划（STRIPS 的衍生体系）。它生成的每一个行为都完全由编写的动作、目标、代价以及当前世界状态决定。正是这种确定性使它具备可调试性。
+</Alert>
+
+---
+
+## 2. FSM vs. GOAP：超越僵化的状态转换
+
+### 2.1 有限状态机及其失效模式
+
+射击游戏 AI 的默认架构是有限状态机（finite state machine）：一组具名状态和一张显式的转换表。
+
+| 状态 | 进入条件 | 退出转换 |
+|---|---|---|
+| `Idle` | 生成 / 丢失目标 N 秒 | 听到声音或看到目标 -> `Alert` |
+| `Alert` | 听到动静 | 看到目标 -> `Attack`，超时 -> `Idle` |
+| `Attack` | 有视线 | 生命值低 -> `Flee`，丢失视线 -> `Alert` |
+| `Flee` | 生命值低于阈值 | N 秒后 -> `Idle` |
+
+只有四个状态时，编写和阅读都很轻松。但随着规模扩大，它会迅速恶化：
+
+- **转换数量增长。** 每个新状态都可能需要与每个现有状态建立双向边。添加 `TakeCover`、`Reload`、`Flank` 和 `Suppress` 会将状态从 4 个增加到 8 个，边数从寥寥几条增加到数十条。设计师必须推理的*交互*数量大致呈二次方增长。
+- **未处理的边界情况。** 如果智能体处于 `Flee` 状态、路径被正在关闭的门阻挡，同时玩家又在视线内，会发生什么？如果没人写这条边，智能体就会卡住，或者在相邻帧之间在两个状态间来回震荡。
+- **上下文存在于图中。** “仅在未受火力压制且有可用掩体时才装弹”必须在所有可能装弹的状态中编码为转换守卫条件（guard）。同一条规则被复制多份，而各份副本会逐渐产生偏差。
+- **按房间编写。** 为了实现包抄，设计师会针对每场遭遇战编写脚本。它只在该房间有效，换个地方就不行了。
+
+### 2.2 GOAP：从*如何做*到*要什么*
+
+GOAP 改变了智能体提出的问题。FSM 问的是：*“我处于状态 X 且发生了事件 Y；我该去哪个状态？”* GOAP 问的是：*“我希望世界满足条件 G；从这里出发，哪一系列可用动作能带我到达那里？”*
+
+| | FSM | GOAP |
+|---|---|---|
+| 行为定义方式 | 转换图 | 目标 + 动作前置条件/效果 |
+| 序列决定时机 | 编写阶段 | 运行时，通过搜索 |
+| 添加新行为 | 添加节点 + 连接到相关节点的边 | 添加一个包含前置条件与效果的动作 |
+| 失败处理 | 需要显式边 | 计划失效，重新规划（replan） |
+| 调试产物 | 状态轨迹（state trace） | 计划轨迹（目标、所选动作、代价） |
+
+![左右分栏技术对比图：左侧为带有密集转换箭头的五状态有限状态机，右侧为从当前状态到目标的目标导向行动规划（GOAP）序列](../../../assets/blog/fear-goap/1.webp)
+*图 1：左侧为人工连线转换且存在未处理边的 FSM。右侧为在运行时从当前状态推导出计划的 GOAP。*
+
+<Alert variant="info">
+一个让人惊讶的细节是：《F.E.A.R.》依然使用了有限状态机。Orkin 在 GDC 2006 的演讲《Three States and a Plan》中描述了一个仅有**三个**状态（`Goto`、`Animate`、`UseSmartObject`）的 FSM，用来执行规划器生成的任何内容。FSM 并没有消失，而是缩减为一个微小、通用的执行器，决策逻辑则转移到了规划器中。
+</Alert>
+
+---
+
+## 3. 《F.E.A.R.》中 GOAP 的剖析
+
+三个数据结构支撑着整个系统。
+
+![单个智能体 GOAP 管线的架构流程图：传感器将世界状态和目标选择器送入由动作库支撑的 A* 规划器，向最小化的三状态执行器 FSM 与游戏世界输出计划队列，并包含重新规划反馈回路](../../../assets/blog/fear-goap/2.webp)
+*图 2：单个智能体的 GOAP 管线。传感器写入世界状态，选定目标后，规划器生成动作序列，再由最小化执行器运行。*
+
+### 3.1 世界状态（World State）
+
+世界状态是智能体对当前局势的*符号化*视角：一组事实（fact），每个事实都是一个带有小取值（通常为布尔值或枚举）的属性。在 Orkin 的设计中，它是一个紧凑、固定大小的属性/值对数组，这使得在搜索过程中执行成千上万次状态复制和比较时开销依然足够低。
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="world_state.hpp"
+  code={`enum class Key : uint8_t {
+  WeaponLoaded, AtCover, CoverAvailable, TargetVisible,
+  TargetDead, UnderFire, InFormation, FlankRouteOpen, Armed,
+  KEY_COUNT
+};
+
+struct Fact { Key key; uint8_t value; };      // 值：bool 或小型 enum
+
+struct WorldState {
+  uint8_t v[(int)Key::KEY_COUNT];             // 固定大小：复制开销低
+  bool satisfies(const WorldState& goal, uint64_t careMask) const {
+    for (int i = 0; i < (int)Key::KEY_COUNT; ++i)
+      if ((careMask >> i) & 1 && v[i] != goal.v[i]) return false;
+    return true;
+  }
+};`}
+/>
+
+这里有两个设计要点至关重要：
+
+1. **状态是一种抽象，而不是游戏世界的镜像。** 射线检测（raycast）、导航网格查询和分队数据都是定期写入这些符号的*传感器*。规划器永远不会执行射线检测。正是这一点使搜索在计算上变得可行。
+2. **目标是部分赋值。** 像 `TargetDead = true` 这样的目标并不关心其他任何内容。只需要匹配目标提到的键，这就是上面 `careMask` 所代表的含义。
+
+### 3.2 目标（Goals）
+
+每个目标都是期望的世界状态加上一个根据当前上下文返回分数的**相关度（relevance）**函数。士兵的典型目标包括：`KillTarget`、`Patrol`、`Dodge`、`TakeCover`、`Investigate`、`Reload`。
+
+在运行时，目标集合会被持续评估，相关度最高的目标胜出。`Patrol` 返回一个较低的常数；当 `UnderFire` 为真而 `AtCover` 为假时，`TakeCover` 上升；当已知目标时，`KillTarget` 上升。因此，优先级会*随上下文动态切换*，无需在它们之间编写显式转换。如果规划器无法为最高目标找到计划，系统就会回退到下一个最相关的目标。
+
+### 3.3 动作（Actions）
+
+动作是一个小巧、自包含的单元，包含四个部分：
+
+| 部分 | 含义 | 示例：`AttackFromCover` |
+|---|---|---|
+| **前置条件（Preconditions）** | 执行前必须成立的世界状态 | `AtCover = true`、`WeaponLoaded = true`、`TargetVisible = true` |
+| **效果（Effects）** | 完成后对世界状态的改变 | `TargetDead = true` |
+| **代价（Cost）** | 搜索使用的标量值 | 若已在掩体位置则较低 |
+| **运行时行为** | 执行器实际执行的操作 | 播放动画、开火 |
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="actions.hpp"
+  code={`struct Action {
+  const char* name;
+  WorldState  pre;   uint64_t preMask;    // 运行时必须为 true
+  WorldState  eff;   uint64_t effMask;    // 完成后变为 true 的状态
+  float       baseCost;
+  virtual float cost(const Context& c) const { return baseCost; }
+  virtual bool  contextValid(const Context& c) const { return true; }
+};
+
+// Reload:           pre: { Armed }                  eff: { WeaponLoaded }
+// GotoCover:        pre: { CoverAvailable }         eff: { AtCover }
+// AttackFromCover:  pre: { AtCover, WeaponLoaded }  eff: { TargetDead }
+// FlipTableCover:   pre: { TableNearby }            eff: { AtCover }   // 智能对象（smart object）
+// SuppressFire:     pre: { WeaponLoaded }           eff: { TargetSuppressed }`}
+/>
+
+请注意，`FlipTableCover` 和 `GotoCover` 具有**相同的效果**。规划器并不在乎使用哪一个；它会根据代价以及前置条件当前是否可满足来进行选择。翻倒桌子也因此成为一等战术选项，而不是一段写死的演出。
+
+### 3.4 解耦与代价
+
+任何动作都不会引用其他动作。任何地方都不存在 `Reload -> GotoCover` 这样的边。动作只引用*世界状态符号*，而执行顺序则由哪些效果满足哪些前置条件自然推导出来。
+
+由此带来的影响：
+
+- **模块化。** 设计师添加一个 `ThrowGrenade`，设定 `pre: {HasGrenade, TargetVisible}` 和 `eff: {TargetFlushed}`。无需修改任何现有动作，任何能从中获益的计划现在都会使用它。
+- **从同一动作池生成各原型行为。** 不同的敌人类型只是同一动作库的不同*子集*。从重装兵身上移除 `FlipTableCover`，它就永远不会使用桌子。
+- **将代价作为调优旋钮。** 代价在有效备选方案之间引导规划器。在正式发售的游戏中，大多数代价都是创作者设定的常数；系统也可以将代价设为*动态*的，例如 `GotoCover::cost = pathDistance(cover) * (1 + threatAtCover)`，这样最划算的选项会随着战局变化而改变。
+
+<Alert variant="info">
+代价不仅用于在同等选项之间做抉择。当侧翼路线畅通时，把 `Flank` 的代价设得比 `AdvanceFrontal` 略低，就能在没有写任何侧翼专用规则的情况下让侧翼包抄成为*默认*行为。用这种方式调整行为，更像是调节权重，而不是编写逻辑。
+</Alert>
+
+---
+
+## 4. 在动作空间中进行 A* 搜索
+
+### 4.1 搜索图究竟是什么
+
+人们听到“游戏 AI 中的 A*”，通常会想到导航网格（navmesh）上的路径点。GOAP 在一个完全不同的图上使用相同的算法：
+
+| | 导航 A* | 规划 A* |
+|---|---|---|
+| 节点 | 导航网格上的位置 | 世界状态 |
+| 边 | 可通行的连接 | 动作（满足前置条件时适用） |
+| 边代价 | 距离 / 地形 | 动作代价 |
+| 目标检测 | 到达目标位置 | 状态满足目标 |
+| 启发函数 | 欧氏距离 | 未满足目标事实的数量 |
+
+算法本身完全相同：维护一个按 `f = g + h` 排序的开放集（open set），扩展最优节点，不断重复。改变的只是节点和边的定义（Hart, Nilsson & Raphael, 1968）。
+
+### 4.2 逆向搜索（Regressive search）
+
+规划可以向前运行（从当前状态出发，应用合法动作），也可以**向后（backward）**运行（从目标出发，寻找其*效果*能满足未满足目标事实的动作，然后将这些事实替换为该动作的*前置条件*）。Orkin 的公式化方案是从目标向当前世界状态进行逆向搜索。直观来看，逆向搜索的分支因子（branching factor）较小，因为只考虑对尚未满足的事实有贡献的动作。
+
+以下是目标为 `TargetDead = true`、起始状态为 `{AtCover=false, WeaponLoaded=false, Armed=true, CoverAvailable=true}` 的推演轨迹：
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="plan_trace.txt"
+  code={`未满足：{ TargetDead }
+  <- AttackFromCover  (eff: TargetDead)
+     新的未满足：{ AtCover, WeaponLoaded, TargetVisible }
+
+  <- GotoCover        (eff: AtCover)          代价 3.0
+     新的未满足：{ WeaponLoaded, TargetVisible, CoverAvailable }
+  <- Reload           (eff: WeaponLoaded)     代价 1.5
+     新的未满足：{ TargetVisible, CoverAvailable, Armed }
+
+  其余事实在当前状态中均已为真  -> 通过目标检测
+
+计划（执行顺序）：Reload -> GotoCover -> AttackFromCover
+总代价：1.5 + 3.0 + AttackFromCover.cost`}
+/>
+
+![逆向搜索示意图：从右向左读取，从目标 TargetDead 经由使用 GotoCover 和 Reload 的未满足世界状态子目标到达绿色的匹配起始状态，图中标出了被剪枝的 FlipTableCover 分支和琥珀色高亮的选定路径](../../../assets/blog/fear-goap/3.webp)
+*图 3：从目标出发的逆向 A\* 搜索。节点是未满足事实的集合，边是动作；代价最低的有效路径已高亮标出。*
+
+如果 `CoverAvailable` 为假，那么 `GotoCover` 就不合法，搜索会尝试 `FlipTableCover` 或放弃该分支；如果所有分支都失败，目标选择器就会回退到下一个最相关的目标。
+
+### 4.3 执行与重新规划
+
+计划并非不可更改的承诺。每次更新时，执行器都会检查*当前*动作的前置条件是否依然成立，以及世界状态变化是否使后续步骤失效。如果玩家击杀了掩体桌后的敌人、门被堵住，或者武器被击落，计划就会被丢弃并重新请求新计划。这正是 GOAP 相比 FSM 具备鲁棒性的原因：意外情况不是未处理的转换，而只是一个新的规划问题。
+
+### 4.4 涌现出的小队行为，以及背后真正发生的事
+
+著名的“它们在协同作战”效果包含两个要素，有必要把它们说清楚：
+
+1. **各自求解独立问题的个体规划器**。
+2. **小队层级（squad-level layer）**，负责共享战术信息，并利用围绕玩家位置的槽位式（slot-style）分配来指派目标或角色（例如指定谁推进、谁火力压制、谁包抄侧翼）。
+
+智能体之间并不会互相协商。小队层级只是给每个智能体分配一个*目标*；每个智能体再使用自己的世界状态和代价，自行规划达成该目标的路径。
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="squad.cpp"
+  code={`// 小队层级：以较低频率运行，写入的是目标而非动作序列
+void Squad::assignRoles(const ThreatInfo& t) {
+  auto ranked = rankBySuitability(members, t.position);   // 距离、视线（LOS）、弹药
+  ranked[0].setGoal(Goal::SuppressTarget);                // 压制玩家
+  ranked[1].setGoal(Goal::FlankTarget);                   // 期望状态：FlankPositionReached
+  for (auto i = 2; i < ranked.size(); ++i)
+    ranked[i].setGoal(Goal::KillTarget);                  // 默认压迫
+}
+
+// 智能体 0 计划：[Reload] -> [FlipTableCover] -> [SuppressFire]
+// 智能体 1 计划：[GotoFlankRoute] -> [MoveAlongRoute] -> [AttackFromCover]
+// 智能体 2 计划：[GotoCover] -> [AttackFromCover]
+//
+// 没有遭遇战脚本。同一套 assignRoles() 会在仓库、
+// 走廊或办公室中运行。房间提供不同的事实
+// （桌子、路线、掩体）；计划也随之不同。`}
+/>
+
+![俯视战术平面图：展示小队层级向三名拥有独立行动计划的智能体分配 Suppress、Flank 和 Kill 目标，围绕倾倒的桌子、侧翼路线和掩体针对玩家展开行动](../../../assets/blog/fear-goap/4.webp)
+*图 4：小队协同。一次角色分配，三种独立规划的行为；掀桌、侧翼路线和掩体选择均来自房间数据，而非脚本。*
+
+<Alert variant="warning">
+**另一个误区。** 无线电呼叫（“他在包抄！”、“掩护我！”）听起来像是智能体在彼此对话并共同制定计划。事实并非如此。对白只是一个叙事层，用来宣告目标和计划步骤，让*玩家*能够看清局势。这是非常出色的设计，因为它让符号系统变得清晰可读，但协同本身源自角色分配加上每个智能体的独立规划。
+</Alert>
+
+---
+
+## 5. 架构权衡与它为何至今依然重要
+
+### 5.1 GOAP 的代价
+
+| 关注点 | 可能出现的问题 | 常见缓解措施 |
+|---|---|---|
+| **规划开销** | 搜索时间随分支因子和计划深度增长；峰值可能打爆帧预算 | 保持精简的符号状态、限制计划长度、跨帧时间切片（time-slicing）规划、缓存计划 |
+| **启发函数质量** | 弱启发函数会扩展大量节点；不可采纳（inadmissible）的启发函数会返回次优计划 | 统计未满足事实的数量；调整动作代价而不是启发函数 |
+| **编写质量** | 一个草率的前置条件或遗漏的效果就会导致看似荒谬的计划 | 严格的符号命名、对照符号集审查每个动作、对计划编写单元测试 |
+| **调试涌现行为** | “他为什么这么做？”无法用单行代码回答 | 每次重新规划时记录目标、计划、代价和世界状态；在引擎内可视化计划 |
+| **频繁重新规划抖动（thrash）** | 噪声传感器让事实来回翻转，导致智能体不断更换计划 | 为传感器加入迟滞（hysteresis）、为每个计划设定最短承诺时间 |
+| **设计师的可预测性** | 难以保证出现*特定*的戏剧节奏或瞬间 | 在强调创作把控的地方使用脚本化行为或小队级指令 |
+
+### 5.2 工作室为何将 GOAP 与其他结构搭配使用
+
+- **行为树（Behavior trees）** 在行为主要由*带条件的编写序列*组成、且设计师需要直观查看和微调流程时更为合适。许多团队用行为树负责逐刻执行，用规划器（或效用系统）负责高层目标选择。
+- **分层任务网络（HTN）** 用预先编写的“复合任务分解为子任务”替代盲目搜索。它限制了搜索空间，使计划更可预测、开销更低，代价是需要更多手工编写的结构。*《Killzone 2》* 是最著名的已发售案例。
+- **效用 AI（Utility AI）** 擅长对选项进行连续打分，能够自然地融入 GOAP 的目标相关度评估步骤。
+
+与其说它们是竞争对手，不如说它们处于“编写（authored）与搜索（searched）”光谱上的不同位置。
+
+### 5.3 核心启示
+
+《F.E.A.R.》留下的持久启示并不是“使用 GOAP”，而是一组适用于任何动态环境系统的原则：
+
+1. **声明目标，而非过程。** 说明什么必须为真，让系统自己寻找路径。
+2. **解耦行为单元。** 仅通过共享状态通信的组件，可以在不改动彼此的情况下添加、移除和重新组合。
+3. **搜索胜过枚举。** 规划器能处理你没有写出来的组合；状态图只能处理你写出来的组合。
+4. **让执行器保持简单。** 三个 FSM 状态就已足够，因为智能存在于规划器中。
+5. **让推理过程清晰可读。** 向玩家（并通过轨迹向开发者）呈现计划意图，能把隐藏的逻辑变成可见的玩法特性。
+
+现代射击游戏大多拥有更好的动画、更好的导航网格和更丰富的内容。它们往往缺少的，是一种把意外情况当作正常规划输入的架构。正是这一点，而不是画面，让 2005 年的一场走廊交火至今仍显得更聪明。
+
+---
+
+## 参考文献与延伸阅读
+
+- **Jeff Orkin (GDC 2006).** <a href="https://www.gamedevs.org/uploads/three-states-plan-ai-of-fear.pdf" target="_blank" rel="noopener noreferrer">*Three States and a Plan: The A.I. of F.E.A.R.*</a>. 三状态执行器、目标与动作结构以及规划器集成的核心原始资料。
+- **Jeff Orkin.** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Goal-Oriented Action Planning (GOAP) resource page*</a>. 收录了《F.E.A.R.》及后续项目中关于 GOAP 的论文、幻灯片和文章。
+- **Jeff Orkin (2004).** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Symbolic Representation of Game World State: Toward Real-Time Planning in Games*</a>. AAAI Challenges in Game AI 研讨会论文；论证了紧凑符号化世界状态的必要性。
+- **Jeff Orkin (2003).** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Applying Goal-Oriented Action Planning to Games*</a>. 收录于 *AI Game Programming Wisdom 2*（Charles River Media）；涵盖规划器设计与小队层级。
+- **Hart, Nilsson & Raphael (1968).** <a href="https://doi.org/10.1109/TSSC.1968.300136" target="_blank" rel="noopener noreferrer">*A Formal Basis for the Heuristic Determination of Minimum Cost Paths*</a>. A* 算法的原始论文，发表于 IEEE Transactions on Systems Science and Cybernetics。
+- **Fikes & Nilsson (1971).** <a href="https://doi.org/10.1016/0004-3702(71)90010-5" target="_blank" rel="noopener noreferrer">*STRIPS: A New Approach to the Application of Theorem Proving to Problem Solving*</a>. GOAP 所继承的前置条件/效果动作模型的起源。
+- **Erol, Hendler & Nau (1994).** <a href="https://aaai.org/papers/01123-aaai94-173-htn-planning-complexity-and-expressivity/" target="_blank" rel="noopener noreferrer">*HTN Planning: Complexity and Expressivity*</a>. AAAI-94 文集；分层任务网络规划的形式化理论背景。
+- **Champandard, Straatman & Verweij (2009).** <a href="https://www.guerrilla-games.com/read/killzone-2-multiplayer-bots" target="_blank" rel="noopener noreferrer">*Killzone 2 Multiplayer Bots*</a>. Game AI Conference / Guerrilla Games；介绍 Guerrilla 如何在已发售的射击游戏中应用分层任务网络（HTN）规划。
+- **Isla (2005).** <a href="https://www.gdcvault.com/" target="_blank" rel="noopener noreferrer">*Handling Complexity in the Halo 2 AI*</a>. GDC 演讲；同一时期基于行为树的对照方案。可在 GDC Vault 中搜索该演讲。
+
+---
+
+## 技术术语表
+
+| 术语 | 定义 |
+|---|---|
+| **A\* 搜索（A\* search）** | 按 `f = g + h`（已产生代价加上到达目标的启发式估计）对节点排序的最佳优先图搜索。 |
+| **动作（Action）** | 由前置条件、效果和代价定义的原子级行为。 |
+| **行为树（Behavior tree / BT）** | 每个刻（tick）评估以选择行为的控制节点与任务节点树；更适合预先编写的序列。 |
+| **分支因子（Branching factor）** | 每个搜索节点的平均后继节点数；规划开销的主要驱动因素。 |
+| **代价（Cost）** | 附加在动作上的标量权重，用于在有效备选方案之间引导规划器。 |
+| **效果（Effect）** | 动作完成时对世界状态产生的改变。 |
+| **FSM（有限状态机 / finite state machine）** | 由固定状态集合及状态间显式转换组成的模型。 |
+| **GOAP** | Goal-Oriented Action Planning（目标导向行动规划）：先选择目标，再搜索达成该目标的动作序列。 |
+| **目标（Goal）** | 智能体希望为真的世界状态事实的部分赋值，附带相关度评分。 |
+| **启发函数（Heuristic）** | 用于聚焦搜索、估计到达目标剩余代价的函数或值。 |
+| **HTN** | Hierarchical Task Network（分层任务网络）：通过编写的方法将复合任务分解为子任务来进行规划。 |
+| **前置条件（Precondition）** | 动作执行前必须成立的世界状态条件。 |
+| **逆向搜索（Regressive search）** | 从目标出发向回规划，用达成未满足事实的动作的前置条件替换这些事实。 |
+| **相关度（Relevance）** | 决定当前追求哪个目标的上下文相关评分。 |
+| **重新规划（Replanning）** | 当执行导致计划失效时，丢弃原计划并重新搜索。 |
+| **智能对象（Smart object）** | 自带智能体交互动画与逻辑的世界对象（例如可掀翻的桌子）。 |
+| **STRIPS** | 1971 年使用前置条件与效果的规划形式体系；GOAP 动作模型的渊源。 |
+| **效用 AI（Utility AI）** | 使用连续函数为选项打分并挑选最高分方案的决策方法。 |
+| **世界状态（World state）** | 表示智能体对当前局势看法的紧凑符号化事实集合。 |

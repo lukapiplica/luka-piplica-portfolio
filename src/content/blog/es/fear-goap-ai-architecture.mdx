@@ -1,0 +1,323 @@
+---
+title: "Por qué la IA de F.E.A.R. (2005) sigue superando a los shooters modernos"
+description: "Por dentro de la IA de F.E.A.R. (2005): estado del mundo, metas, acciones y búsqueda A*, y por qué GOAP aún supera a las máquinas de estados rígidas."
+publishedAt: "2026-12-11"
+author: "Luka Piplica"
+tags: ["game-ai", "goap", "ai-planning", "a-star", "game-architecture", "game-engineering"]
+featured: true
+locale: es
+image: "../../../assets/blog/fear-goap/featured.webp"
+imageAlt: "Arte promocional en modo oscuro de Alma Wade de F.E.A.R., rodeada por un aura brillante de color naranja dorado"
+---
+
+import { Alert } from '@/components/ui/feedback/Alert';
+import CodeBlock from '../../../components/ui/content/CodeBlock/CodeBlock.astro';
+
+## 1. Introducción: La paradoja de la IA moderna en videojuegos
+
+Un shooter de generación actual puede renderizar reflejos especulares a nivel de subpíxel sobre asfalto mojado, trazar rayos de un fogonazo a través de una habitación y capturar mediante motion-capture cada animación de recarga. Y entonces un enemigo corre hacia una cobertura, reproduce exactamente la misma animación de «asomarse» que hace cuarenta segundos y se queda ahí hasta que le lanzas una granada.
+
+Esta brecha no es un problema de presupuesto. Es un problema de arquitectura. La fidelidad visual escala con el hardware y el tamaño del equipo de arte. El comportamiento táctico creíble escala según cómo el sistema de toma de decisiones maneja *situaciones que nadie programó de antemano*.
+
+*F.E.A.R.* (Monolith Productions, 2005) sigue siendo el punto de referencia habitual debido a una sola decisión de diseño: la IA no almacena *qué hacer en cada situación*. Almacena *cómo debe ser el mundo para que una acción sea válida*, *cómo queda el mundo después* y *qué quiere lograr el agente en ese momento*. Luego, un planificador busca en tiempo de ejecución una secuencia que conecte ambas cosas. Este fue el sistema Goal-Oriented Action Planning (GOAP) de Jeff Orkin, y funcionaba en hardware de PC de 2005 (y más tarde en consolas de séptima generación).
+
+Esta publicación explica cómo funciona ese sistema en tiempo de ejecución, dónde se equivoca la narrativa popular al respecto y cuál es su coste.
+
+<Alert variant="warning">
+**Error común.** GOAP no es aprendizaje automático (machine learning). No hay datos de entrenamiento, ni redes neuronales, ni políticas aprendidas. Es planificación simbólica clásica (descendiente de STRIPS) con una búsqueda heurística en grafos. Cada comportamiento que produce está totalmente determinado por las acciones definidas, las metas, los costes y el estado actual del mundo. Ese determinismo es precisamente lo que permite depurarlo con facilidad.
+</Alert>
+
+---
+
+## 2. FSM vs. GOAP: Más allá de las transiciones de estado rígidas
+
+### 2.1 Máquinas de estados finitos (FSM) y su punto de fallo
+
+La arquitectura predeterminada para la IA de shooters es una máquina de estados finitos (FSM): un conjunto de estados con nombre y una tabla de transiciones explícita.
+
+| Estado | Condición de entrada | Transiciones de salida |
+|---|---|---|
+| `Idle` | Aparición / objetivo perdido durante N segundos | -> `Alert` ante ruido o contacto visual |
+| `Alert` | Escuchó algo | -> `Attack` al ver al objetivo, -> `Idle` por tiempo agotado |
+| `Attack` | Tiene línea de visión | -> `Flee` con poca salud, -> `Alert` al perder línea de visión |
+| `Flee` | Salud por debajo del umbral | -> `Idle` tras N segundos |
+
+Con cuatro estados es fácil de crear y fácil de leer. Pero se degrada rápidamente:
+
+- **Crecimiento de transiciones.** Cada nuevo estado necesita potencialmente aristas hacia y desde cada estado existente. Añadir `TakeCover`, `Reload`, `Flank` y `Suppress` te lleva de 4 estados a 8 y de un puñado de aristas a docenas. El número de *interacciones* que el diseñador debe analizar crece de forma aproximadamente cuadrática.
+- **Casos límite no contemplados.** ¿Qué ocurre si el agente está en `Flee`, su camino queda bloqueado por una puerta que se cierra y el jugador está en su línea de visión? Si nadie programó esa arista, el agente se queda bloqueado u oscila entre dos estados en fotogramas alternos.
+- **El contexto vive en el grafo.** «Recargar solo si no está bajo fuego y hay cobertura disponible» debe codificarse como una condición de guarda (guard) en cada estado desde el que sea posible recargar. La misma regla se duplica y las copias terminan divergiendo.
+- **Diseño por habitación.** Para lograr el flanqueo, los diseñadores lo programan por encuentro. Funciona en esa habitación y en ninguna otra.
+
+### 2.2 GOAP: del *cómo* al *qué*
+
+GOAP cambia la pregunta que se hace el agente. Una FSM pregunta: *«Estoy en el estado X y ocurrió el evento Y; ¿a qué estado voy?»* GOAP pregunta: *«Quiero que el mundo cumpla la condición G; ¿qué secuencia de acciones disponibles me lleva hasta allí desde aquí?»*
+
+| | FSM | GOAP |
+|---|---|---|
+| Comportamiento definido por | Grafo de transiciones | Metas + precondiciones/efectos de acciones |
+| Secuenciación decidida | En tiempo de diseño (authoring) | En tiempo de ejecución, mediante búsqueda |
+| Añadir un comportamiento | Añadir nodo + aristas a nodos relacionados | Añadir una acción con precondiciones y efectos |
+| Manejo de fallos | Requiere una arista explícita | Plan invalidado, replanificación |
+| Artefacto de depuración | Traza de estados (State trace) | Traza del plan (meta, acciones elegidas, costes) |
+
+![Diagrama técnico comparativo dividido que contrasta una máquina de estados finitos de cinco estados con densas flechas de transición a la izquierda frente a una secuencia de Goal-Oriented Action Planning desde el estado actual hasta la meta a la derecha](../../../assets/blog/fear-goap/1.webp)
+*Figura 1: A la izquierda, una FSM con transiciones conectadas manualmente y aristas no contempladas. A la derecha, GOAP derivando un plan desde el estado actual hasta la meta en tiempo de ejecución.*
+
+<Alert variant="info">
+Un detalle que sorprende a muchos: *F.E.A.R.* seguía utilizando una máquina de estados finitos. La charla de Orkin en la GDC 2006, *Three States and a Plan*, describe una FSM con solo **tres** estados (`Goto`, `Animate`, `UseSmartObject`) que ejecuta todo lo que produce el planificador. La FSM no desapareció; se redujo a un ejecutor diminuto y genérico, y la lógica de decisión se trasladó al planificador.
+</Alert>
+
+---
+
+## 3. Anatomía de GOAP en *F.E.A.R.*
+
+Tres estructuras de datos sostienen todo el sistema.
+
+![Diagrama de flujo arquitectónico de la tubería GOAP por agente que muestra los Sensores alimentando el Estado del Mundo y el Selector de Metas hacia un Planificador A* respaldado por una Biblioteca de Acciones, enviando una Cola de Plan a un Ejecutor FSM mínimo de tres estados y al Mundo del Juego, con un bucle de retroalimentación de replanificación](../../../assets/blog/fear-goap/2.webp)
+*Figura 2: Pipeline GOAP por agente. Los sensores escriben el estado del mundo, se selecciona una meta, el planificador produce una secuencia de acciones y un ejecutor mínimo la ejecuta.*
+
+### 3.1 Estado del mundo (World State)
+
+El estado del mundo es la visión *simbólica* que tiene el agente de la situación: un conjunto de hechos, cada uno formado por un atributo con un valor pequeño (normalmente booleano o enumerado). En el diseño de Orkin es un arreglo compacto de tamaño fijo de pares atributo/valor, lo que mantiene la copia y comparación de estados lo suficientemente barata como para realizarse miles de veces durante una búsqueda.
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="world_state.hpp"
+  code={`enum class Key : uint8_t {
+  WeaponLoaded, AtCover, CoverAvailable, TargetVisible,
+  TargetDead, UnderFire, InFormation, FlankRouteOpen, Armed,
+  KEY_COUNT
+};
+
+struct Fact { Key key; uint8_t value; };      // valor: booleano o enum pequeño
+
+struct WorldState {
+  uint8_t v[(int)Key::KEY_COUNT];             // tamaño fijo: barato de copiar
+  bool satisfies(const WorldState& goal, uint64_t careMask) const {
+    for (int i = 0; i < (int)Key::KEY_COUNT; ++i)
+      if ((careMask >> i) & 1 && v[i] != goal.v[i]) return false;
+    return true;
+  }
+};`}
+/>
+
+Aquí importan dos puntos de diseño:
+
+1. **El estado es una abstracción, no un espejo del mundo del juego.** Los raycasts, las consultas al navmesh y los datos del escuadrón son *sensores* que escriben periódicamente en estos símbolos. El planificador nunca lanza raycasts. Eso es lo que hace que buscar en él sea manejable.
+2. **Una meta es una asignación parcial.** Una meta como `TargetDead = true` no se preocupa por nada más. Solo deben coincidir las claves que la meta menciona, que es lo que representa la máscara `careMask` anterior.
+
+### 3.2 Metas (Goals)
+
+Cada meta consiste en un estado del mundo deseado más una función de **relevancia** que devuelve una puntuación a partir del contexto actual. Metas típicas para un soldado: `KillTarget`, `Patrol`, `Dodge`, `TakeCover`, `Investigate`, `Reload`.
+
+En tiempo de ejecución, el conjunto de metas se evalúa continuamente y gana la más relevante. `Patrol` devuelve una constante baja. `TakeCover` sube cuando `UnderFire` está activo y `AtCover` no. `KillTarget` sube cuando se conoce un objetivo. Por lo tanto, las prioridades *cambian con el contexto* sin ninguna transición explícita entre ellas. Si el planificador no puede encontrar un plan para la meta principal, el sistema pasa automáticamente a la siguiente más relevante.
+
+### 3.3 Acciones (Actions)
+
+Una acción es una unidad pequeña y autocontenida con cuatro partes:
+
+| Parte | Significado | Ejemplo: `AttackFromCover` |
+|---|---|---|
+| **Precondiciones (Preconditions)** | Estado del mundo que debe cumplirse para ejecutarse | `AtCover = true`, `WeaponLoaded = true`, `TargetVisible = true` |
+| **Efectos (Effects)** | Cambios en el estado del mundo al completarse | `TargetDead = true` |
+| **Coste (Cost)** | Escalar utilizado por la búsqueda | bajo si ya está en posición |
+| **Comportamiento en ejecución** | Lo que el ejecutor hace realmente | reproducir animación, disparar arma |
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="actions.hpp"
+  code={`struct Action {
+  const char* name;
+  WorldState  pre;   uint64_t preMask;    // debe ser verdadero para ejecutarse
+  WorldState  eff;   uint64_t effMask;    // lo que pasa a ser verdadero
+  float       baseCost;
+  virtual float cost(const Context& c) const { return baseCost; }
+  virtual bool  contextValid(const Context& c) const { return true; }
+};
+
+// Reload:           pre: { Armed }                  eff: { WeaponLoaded }
+// GotoCover:        pre: { CoverAvailable }         eff: { AtCover }
+// AttackFromCover:  pre: { AtCover, WeaponLoaded }  eff: { TargetDead }
+// FlipTableCover:   pre: { TableNearby }            eff: { AtCover }   // objeto inteligente
+// SuppressFire:     pre: { WeaponLoaded }           eff: { TargetSuppressed }`}
+/>
+
+Observa que `FlipTableCover` y `GotoCover` tienen **el mismo efecto**. Al planificador no le importa cuál utilizar; elige según el coste y según si las precondiciones se cumplen en ese momento. Así es como volcar una mesa se convierte en una opción táctica de primer nivel en lugar de un momento guionizado.
+
+### 3.4 Desacoplamiento y coste
+
+Ninguna acción hace referencia a otra acción. No existe ninguna arista `Reload -> GotoCover` en ninguna parte. Las acciones solo hacen referencia a *símbolos del estado del mundo*, y la secuenciación surge de qué efectos satisfacen qué precondiciones.
+
+Consecuencias:
+
+- **Modularidad.** Un diseñador añade `ThrowGrenade` con `pre: {HasGrenade, TargetVisible}` y `eff: {TargetFlushed}`. No se edita ninguna acción existente. Cualquier plan que se beneficie de ella la utilizará a partir de ahora.
+- **Comportamiento por arquetipo desde un único conjunto.** Los distintos tipos de enemigos son simplemente diferentes *subconjuntos* de la misma biblioteca de acciones. Elimina `FlipTableCover` de un soldado pesado y nunca usará mesas.
+- **El coste como perilla de ajuste.** El coste guía al planificador entre alternativas válidas. En el juego publicado la mayoría de los costes eran constantes definidas a mano; un sistema también puede hacer que los costes sean *dinámicos*, por ejemplo `GotoCover::cost = pathDistance(cover) * (1 + threatAtCover)`, de modo que la opción más barata cambie a medida que avanza el combate.
+
+<Alert variant="info">
+El coste no solo decide en caso de empate. Hacer que `Flank` sea ligeramente más barato que `AdvanceFrontal` cuando hay una ruta de flanqueo abierta convierte el flanqueo en el comportamiento *predeterminado* sin una sola regla específica para flanquear. Ajustar el comportamiento de esta manera se parece más a calibrar pesos que a escribir lógica.
+</Alert>
+
+---
+
+## 4. Búsqueda A* a través del espacio de acciones
+
+### 4.1 Qué es realmente el grafo de búsqueda
+
+Cuando la gente oye «A* en IA de videojuegos», piensa en puntos de ruta (waypoints) sobre una malla de navegación. GOAP utiliza el mismo algoritmo sobre un grafo completamente distinto:
+
+| | A* de navegación | A* de planificación |
+|---|---|---|
+| Nodo | Posición en el navmesh | Estado del mundo |
+| Arista | Conexión transitable | Acción (aplicable si se cumplen las precondiciones) |
+| Coste de arista | Distancia / terreno | Coste de la acción |
+| Prueba de meta | Posición objetivo alcanzada | El estado satisface la meta |
+| Heurística | Distancia euclidiana | Cantidad de hechos de la meta sin cumplir |
+
+El algoritmo es idéntico: mantener un conjunto abierto (open set) ordenado por `f = g + h`, expandir el mejor nodo y repetir. Solo cambian las definiciones de nodo y arista (Hart, Nilsson y Raphael, 1968).
+
+### 4.2 Búsqueda regresiva
+
+La planificación puede ejecutarse hacia adelante (desde el estado actual, aplicando acciones válidas) o **hacia atrás** (desde la meta, buscando acciones cuyos *efectos* satisfagan hechos aún no cumplidos y reemplazando esos hechos por las *precondiciones* de la acción). La formulación de Orkin busca hacia atrás, desde la meta hacia el estado actual del mundo. Intuitivamente, la búsqueda inversa tiene un factor de ramificación reducido porque solo se consideran las acciones que contribuyen a un hecho todavía pendiente.
+
+Un recorrido de ejemplo para la meta `TargetDead = true`, partiendo de `{AtCover=false, WeaponLoaded=false, Armed=true, CoverAvailable=true}`:
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="plan_trace.txt"
+  code={`pendientes: { TargetDead }
+  <- AttackFromCover  (eff: TargetDead)
+     nuevos pendientes: { AtCover, WeaponLoaded, TargetVisible }
+
+  <- GotoCover        (eff: AtCover)          coste 3.0
+     nuevos pendientes: { WeaponLoaded, TargetVisible, CoverAvailable }
+  <- Reload           (eff: WeaponLoaded)     coste 1.5
+     nuevos pendientes: { TargetVisible, CoverAvailable, Armed }
+
+  todos los hechos restantes ya son ciertos en el estado actual  -> pasa la prueba de meta
+
+plan (orden de ejecución): Reload -> GotoCover -> AttackFromCover
+coste total: 1.5 + 3.0 + AttackFromCover.cost`}
+/>
+
+![Diagrama de búsqueda hacia atrás leído de derecha a izquierda desde la meta TargetDead a través de submetas pendientes del estado del mundo mediante GotoCover y Reload hasta un estado inicial coincidente en verde, con una rama descartada de FlipTableCover y la ruta elegida resaltada en ámbar](../../../assets/blog/fear-goap/3.webp)
+*Figura 3: Búsqueda A\* regresiva desde la meta. Los nodos son conjuntos de hechos pendientes y las aristas son acciones; la ruta válida más barata aparece resaltada.*
+
+Si `CoverAvailable` fuera falso, `GotoCover` no sería válida, la búsqueda probaría `FlipTableCover` o abandonaría esa rama y, si todo fallara, el selector de metas recurriría a la siguiente meta más relevante.
+
+### 4.3 Ejecución y replanificación
+
+El plan no es un compromiso inamovible. En cada actualización, el ejecutor comprueba que las precondiciones de la acción *actual* sigan cumpliéndose y que el mundo no haya invalidado los pasos posteriores. Si el jugador mata al ocupante de la mesa usada como cobertura, se bloquea una puerta o el arma sale disparada, el plan se descarta y se solicita uno nuevo. De aquí proviene la robustez de GOAP frente a las FSM: una situación imprevista no es una transición no contemplada, sino simplemente un nuevo problema de planificación.
+
+### 4.4 Comportamiento emergente de escuadrón, y qué ocurre en realidad
+
+El famoso efecto de «se coordinan» tiene dos ingredientes, y conviene precisarlos:
+
+1. **Planificadores individuales** que resuelven cada uno su propio problema.
+2. **Una capa de escuadrón (squad layer)** que comparte información táctica y asigna metas o roles (por ejemplo, designar quién avanza, quién suprime y quién flanquea) mediante una asignación por huecos (slots) alrededor de la posición del jugador.
+
+Los agentes no negocian entre sí. La capa de escuadrón entrega a cada uno una *meta*; cada agente planifica su propio camino hacia ella usando su propio estado del mundo y sus propios costes.
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="squad.cpp"
+  code={`// Capa de escuadrón: se ejecuta a baja frecuencia, escribe metas, no secuencias de acciones
+void Squad::assignRoles(const ThreatInfo& t) {
+  auto ranked = rankBySuitability(members, t.position);   // distancia, línea de visión, munición
+  ranked[0].setGoal(Goal::SuppressTarget);                // fija al jugador
+  ranked[1].setGoal(Goal::FlankTarget);                   // busca: FlankPositionReached
+  for (auto i = 2; i < ranked.size(); ++i)
+    ranked[i].setGoal(Goal::KillTarget);                  // presión por defecto
+}
+
+// Plan del agente 0: [Reload] -> [FlipTableCover] -> [SuppressFire]
+// Plan del agente 1: [GotoFlankRoute] -> [MoveAlongRoute] -> [AttackFromCover]
+// Plan del agente 2: [GotoCover] -> [AttackFromCover]
+//
+// Sin guion de encuentro. El mismo assignRoles() se ejecuta en un almacén,
+// un pasillo o una oficina. La sala aporta distintos hechos
+// (mesas, rutas, cobertura); los planes cambian en consecuencia.`}
+/>
+
+![Plano táctico cenital que muestra una capa de escuadrón asignando las metas Suppress, Flank y Kill a tres agentes con planes de acción independientes alrededor de una mesa volcada, una ruta de flanqueo y cobertura frente al jugador](../../../assets/blog/fear-goap/4.webp)
+*Figura 4: Coordinación de escuadrón. Una asignación de roles, tres comportamientos planificados de forma independiente; volcar la mesa, la ruta de flanqueo y la elección de cobertura provienen de los datos de la sala, no de guiones.*
+
+<Alert variant="warning">
+**Otro error común.** Las comunicaciones por radio («¡Está flanqueando!», «¡Cúbranme!») parecen agentes hablando entre sí y planificando juntos. No es así. El diálogo es una capa narrativa que anuncia metas y pasos del plan para que el *jugador* pueda leer la situación. Es un diseño excelente porque hace legible el sistema simbólico, pero la coordinación en sí proviene de la asignación de roles más la planificación por agente.
+</Alert>
+
+---
+
+## 5. Compromisos arquitectónicos y por qué sigue importando
+
+### 5.1 Costes de GOAP
+
+| Aspecto | Qué puede fallar | Mitigación habitual |
+|---|---|---|
+| **Sobrecarga de planificación** | El tiempo de búsqueda crece con el factor de ramificación y la profundidad del plan; los picos pueden reventar el presupuesto de fotograma | Estado simbólico pequeño, limitar la longitud del plan, repartir la planificación entre fotogramas (*time-slicing*), cachear planes |
+| **Calidad de la heurística** | Una heurística débil expande muchos nodos; una no admisible devuelve planes subóptimos | Contar hechos sin cumplir; ajustar costes en lugar de la heurística |
+| **Calidad de diseño (authoring)** | Una precondición descuidada o un efecto faltante produce planes absurdos | Nomenclatura estricta de símbolos, revisión de cada acción frente al conjunto de símbolos, pruebas unitarias sobre planes |
+| **Depurar la emergencia** | «¿Por qué hizo eso?» no tiene una sola línea de código como respuesta | Registrar meta, plan, costes y estado del mundo en cada replanificación; visualizar planes dentro del motor |
+| **Replanificación excesiva (*thrash*)** | Sensores ruidosos alternan hechos de un lado a otro, haciendo que los agentes cambien de plan constantemente | Histéresis en los sensores, tiempo mínimo de compromiso por plan |
+| **Previsibilidad para diseñadores** | Difícil garantizar un *momento* concreto | Usar comportamientos guionizados o directivas de escuadrón donde importe el control creativo |
+
+### 5.2 Por qué los estudios combinan GOAP con otras estructuras
+
+- **Los *behavior trees*** son mejores cuando el comportamiento consiste principalmente en *secuencias diseñadas con condiciones* y los diseñadores necesitan ver y ajustar el flujo. Muchos equipos usan un BT para la ejecución momento a momento y un planificador (o sistema de utilidad) para elegir las metas de alto nivel.
+- **Las *Hierarchical Task Networks* (HTN)** reemplazan la búsqueda ciega por descomposiciones diseñadas de tareas compuestas en subtareas. Restringen el espacio de búsqueda, lo que hace que los planes sean más predecibles y baratos, a costa de una estructura más manual. *Killzone 2* es el ejemplo publicado más conocido.
+- **La *Utility AI*** gestiona bien la puntuación continua de opciones y encaja de forma natural en el paso de relevancia de metas de GOAP.
+
+Más que competidores, son distintos puntos en el espectro entre lo diseñado a mano y lo obtenido por búsqueda.
+
+### 5.3 Conclusión
+
+La lección duradera de *F.E.A.R.* no es «usa GOAP». Es un conjunto de principios que aplican a cualquier sistema que opere en un entorno dinámico:
+
+1. **Declara metas, no procedimientos.** Indica qué debe ser verdadero y deja que el sistema encuentre una ruta.
+2. **Desacopla las unidades de comportamiento.** Los componentes que se comunican solo mediante estado compartido pueden añadirse, eliminarse y recombinarse sin tocarse entre sí.
+3. **La búsqueda supera a la enumeración.** Un planificador resuelve las combinaciones que no escribiste; un grafo de estados cubre solo las que sí definiste.
+4. **Mantén el ejecutor simple.** Tres estados de FSM bastaron porque la inteligencia vivía en el planificador.
+5. **Haz legible el razonamiento.** Mostrar la intención del plan al jugador (y a los desarrolladores mediante trazas) convierte una lógica oculta en una característica visible.
+
+Los shooters modernos suelen tener mejores animaciones, mejores *navmeshes* y más contenido. Lo que a menudo les falta es una arquitectura que trate una situación inesperada como una entrada normal de planificación. Eso, y no los gráficos, es lo que hace que un tiroteo en un pasillo de 2005 pueda seguir pareciendo más inteligente.
+
+---
+
+## Referencias y lecturas recomendadas
+
+- **Jeff Orkin (GDC 2006).** <a href="https://www.gamedevs.org/uploads/three-states-plan-ai-of-fear.pdf" target="_blank" rel="noopener noreferrer">*Three States and a Plan: The A.I. of F.E.A.R.*</a>. Fuente principal sobre el ejecutor de tres estados, la estructura de metas y acciones, y la integración del planificador.
+- **Jeff Orkin.** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Goal-Oriented Action Planning (GOAP) resource page*</a>. Recopilación de artículos, diapositivas y textos sobre GOAP en *F.E.A.R.* y proyectos posteriores.
+- **Jeff Orkin (2004).** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Symbolic Representation of Game World State: Toward Real-Time Planning in Games*</a>. Taller AAAI Challenges in Game AI; el argumento a favor de un estado del mundo simbólico y compacto.
+- **Jeff Orkin (2003).** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Applying Goal-Oriented Action Planning to Games*</a>. En *AI Game Programming Wisdom 2*, Charles River Media; cubre el diseño del planificador y la capa de escuadrón.
+- **Hart, Nilsson & Raphael (1968).** <a href="https://doi.org/10.1109/TSSC.1968.300136" target="_blank" rel="noopener noreferrer">*A Formal Basis for the Heuristic Determination of Minimum Cost Paths*</a>. El artículo original de A*, IEEE Transactions on Systems Science and Cybernetics.
+- **Fikes & Nilsson (1971).** <a href="https://doi.org/10.1016/0004-3702(71)90010-5" target="_blank" rel="noopener noreferrer">*STRIPS: A New Approach to the Application of Theorem Proving to Problem Solving*</a>. Origen del modelo de acción con precondiciones y efectos que hereda GOAP.
+- **Erol, Hendler & Nau (1994).** <a href="https://aaai.org/papers/01123-aaai94-173-htn-planning-complexity-and-expressivity/" target="_blank" rel="noopener noreferrer">*HTN Planning: Complexity and Expressivity*</a>. Actas de AAAI-94; base formal para la planificación mediante redes jerárquicas de tareas.
+- **Champandard, Straatman & Verweij (2009).** <a href="https://www.guerrilla-games.com/read/killzone-2-multiplayer-bots" target="_blank" rel="noopener noreferrer">*Killzone 2 Multiplayer Bots*</a>. Game AI Conference / Guerrilla Games; cómo Guerrilla aplicó la planificación con redes jerárquicas de tareas (HTN) en un shooter publicado.
+- **Isla (2005).** <a href="https://www.gdcvault.com/" target="_blank" rel="noopener noreferrer">*Handling Complexity in the Halo 2 AI*</a>. GDC; el contrapunto basado en *behavior trees* de la misma época. Busca la charla en GDC Vault.
+
+---
+
+## Glosario técnico
+
+| Término | Definición |
+|---|---|
+| **Búsqueda A\*** | Búsqueda en grafos de mejor primero que ordena los nodos según `f = g + h` (coste acumulado más estimación heurística hasta la meta). |
+| **Acción (Action)** | Comportamiento atómico definido por precondiciones, efectos y un coste. |
+| ***Behavior tree* (BT)** | Árbol de nodos de control y tarea evaluado en cada *tick* para seleccionar comportamientos; favorece secuencias diseñadas a mano. |
+| **Factor de ramificación** | Cantidad promedio de sucesores por nodo de búsqueda; el principal motor del coste de planificación. |
+| **Coste (Cost)** | Peso escalar de una acción que guía al planificador entre alternativas válidas. |
+| **Efecto (Effect)** | Cambio que una acción provoca en el estado del mundo al completarse. |
+| **FSM (máquina de estados finitos)** | Modelo con un conjunto fijo de estados y transiciones explícitas entre ellos. |
+| **GOAP** | *Goal-Oriented Action Planning*: elegir una meta y luego buscar una secuencia de acciones que la cumpla. |
+| **Meta (Goal)** | Asignación parcial de hechos del estado del mundo que el agente quiere que sean ciertos, con una puntuación de relevancia. |
+| **Heurística (Heuristic)** | Estimación del coste restante hasta la meta utilizada para enfocar la búsqueda. |
+| **HTN** | *Hierarchical Task Network*: planificación mediante la descomposición de tareas compuestas en subtareas a través de métodos definidos. |
+| **Precondición (Precondition)** | Condición del estado del mundo que debe cumplirse antes de que una acción pueda ejecutarse. |
+| **Búsqueda regresiva** | Planificación hacia atrás desde la meta reemplazando hechos sin cumplir por las precondiciones de las acciones que los logran. |
+| **Relevancia (Relevance)** | Puntuación dependiente del contexto que determina qué meta se persigue en ese momento. |
+| **Replanificación (Replanning)** | Descartar un plan y volver a buscar cuando la ejecución lo invalida. |
+| ***Smart object* (objeto inteligente)** | Objeto del mundo que contiene la animación y la lógica de interacción de los agentes con él (por ejemplo, una mesa que se puede volcar). |
+| **STRIPS** | Formalismo de planificación de 1971 basado en precondiciones y efectos; predecesor del modelo de acciones de GOAP. |
+| **Utility AI** | Enfoque de decisión que puntúa opciones mediante funciones continuas y elige la de mayor valor. |
+| **Estado del mundo (*world state*)** | Conjunto simbólico y compacto de hechos que representa la visión actual del agente sobre la situación. |

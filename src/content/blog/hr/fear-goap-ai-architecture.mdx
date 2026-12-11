@@ -1,0 +1,323 @@
+---
+title: "Zašto AI u igri F.E.A.R. (2005) i dalje nadmudruje moderne pucačine"
+description: "Unutar AI-ja igre F.E.A.R. (2005): stanje svijeta, ciljevi, akcije i A* pretraga prostora akcija te zašto GOAP i dalje nadmašuje krhke state machineove."
+publishedAt: "2026-12-11"
+author: "Luka Piplica"
+tags: ["game-ai", "goap", "ai-planning", "a-star", "game-architecture", "game-engineering"]
+featured: true
+locale: hr
+image: "../../../assets/blog/fear-goap/featured.webp"
+imageAlt: "Promotivna ilustracija Alme Wade iz igre F.E.A.R. u tamnom načinu, okružena sjajnom zlatno-narančastom aurom"
+---
+
+import { Alert } from '@/components/ui/feedback/Alert';
+import CodeBlock from '../../../components/ui/content/CodeBlock/CodeBlock.astro';
+
+## 1. Uvod: Paradoks modernog AI-ja u igrama
+
+Pucačina aktualne generacije može renderirati spekularne odsjaje na razini podpiksela na mokrom asfaltu, pratiti bljesak cijevi ray-tracingom kroz prostoriju i snimiti svaku animaciju ponovnog punjenja motion-captureom. Zatim neprijatelj otrči do zaklona, odigra potpuno istu animaciju „provirivanja“ kao prije četrdeset sekundi i ostane ondje dok na njega ne bacite bombu.
+
+Taj jaz nije problem budžeta. To je problem arhitekture. Vizualna vjernost skalira s hardverom i brojem ljudi u art timu. Uvjerljivo taktičko ponašanje skalira s tim kako sustav odlučivanja upravlja *situacijama koje nitko nije unaprijed osmislio*.
+
+*F.E.A.R.* (Monolith Productions, 2005) i dalje je uobičajena referentna točka zbog jedne dizajnerske odluke: AI ne sprema *što učiniti u kojoj situaciji*. Sprema *kako svijet mora izgledati da bi akcija bila dopuštena*, *kako svijet izgleda nakon toga* i *što agent trenutačno želi*. Planer zatim u stvarnom vremenu izvođenja traži niz koji to dvoje povezuje. Bio je to sustav Goal-Oriented Action Planning (GOAP) Jeffa Orkina, a radio je na PC hardveru iz 2005. (te kasnije na konzolama sedme generacije).
+
+Ovaj članak prolazi kroz to kako taj sustav radi tijekom izvođenja, u čemu griješi popularna priča o njemu i kolika mu je cijena.
+
+<Alert variant="warning">
+**Česta zabluda.** GOAP nije strojno učenje (machine learning). Nema podataka za treniranje, nema neuronske mreže niti naučene politike. To je klasično simboličko planiranje (potomak STRIPS-a) s heurističkim pretraživanjem grafova. Svako ponašanje koje proizvede u potpunosti je određeno definiranim akcijama, ciljevima, cijenama i trenutačnim stanjem svijeta. Upravo taj determinizam čini ga lakim za debugiranje.
+</Alert>
+
+---
+
+## 2. FSM vs. GOAP: Iznad krutih prijelaza stanja
+
+### 2.1 Konačni automati (FSM) i njihov način kvara
+
+Zadana arhitektura za AI u pucačinama jest konačni automat (finite state machine): skup imenovanih stanja i eksplicitna tablica prijelaza.
+
+| Stanje | Uvjet ulaska | Izlazni prijelazi |
+|---|---|---|
+| `Idle` | Pojavljivanje / izgubljen cilj kroz N sekundi | -> `Alert` na zvuk ili vid |
+| `Alert` | Nešto je čuo | -> `Attack` pri pogledu, -> `Idle` pri isteku vremena |
+| `Attack` | Ima liniju vidljivosti | -> `Flee` pri niskom zdravlju, -> `Alert` pri gubitku linije vidljivosti |
+| `Flee` | Zdravlje ispod praga | -> `Idle` nakon N sekundi |
+
+S četiri stanja to je lako osmisliti i lako čitati. Ali se brzo kvari:
+
+- **Rast prijelaza.** Svako novo stanje potencijalno treba bridove prema svakom postojećem stanju i od njega. Dodavanje stanja `TakeCover`, `Reload`, `Flank` i `Suppress` vodi vas s 4 stanja na 8 te sa šačice bridova na desetke. Broj *interakcija* o kojima dizajner mora razmišljati raste otprilike kvadratno.
+- **Neobrađeni rubni slučajevi.** Što se događa ako je agent u stanju `Flee`, put mu blokiraju vrata koja se zatvaraju, a igrač je u liniji vidljivosti? Ako nitko nije napisao taj brid, agent zastane ili oscilirajući skače između dva stanja u izmjeničnim kadrovima.
+- **Kontekst živi u grafu.** „Punjenje samo ako nije pod vatrom i zaklon je dostupan“ mora se kodirati kao prijelazni uvjet (guard) u svakom stanju iz kojeg je punjenje moguće. Ista se pravila dupliciraju, a kopije se s vremenom razilaze.
+- **Osmisliti po prostoriji.** Za postizanje bočnog napada (flanking) dizajneri to skriptiraju po susretu. Radi u toj prostoriji i nigdje drugdje.
+
+### 2.2 GOAP: od *kako* prema *što*
+
+GOAP mijenja pitanje koje agent postavlja. FSM pita: *„U stanju sam X i dogodio se događaj Y; u koje stanje idem?“* GOAP pita: *„Želim da svijet zadovolji uvjet G; koji niz dostupnih akcija me dovodi tamo odavde?“*
+
+| | FSM | GOAP |
+|---|---|---|0149212L
+| Ponašanje definirano | Grafom prijelaza | Ciljevima + preduvjetima/učincima akcija |
+| Redoslijed odlučen | U fazi osmišljavanja (authoring) | Tijekom izvođenja, pretragom |
+| Dodavanje ponašanja | Dodati čvor + bridove na povezane čvorove | Dodati jednu akciju s preduvjetima i učincima |
+| Rukovanje greškama | Treba eksplicitan brid | Plan poništen, ponovno planiranje |
+| Artefakt za debugiranje | Trag stanja (state trace) | Trag plana (cilj, odabrane akcije, cijene) |
+
+![Podijeljeni tehnički usporedni dijagram koji suprotstavlja konačni automat s pet stanja i gustim strelicama prijelaza na lijevoj strani naspram niza Goal-Oriented Action Planninga od trenutačnog stanja do cilja na desnoj strani](../../../assets/blog/fear-goap/1.webp)
+*Slika 1: Lijevo, FSM s ručno povezanim prijelazima i neobrađenim bridovima. Desno, GOAP koji u stvarnom vremenu izvođenja izvodi plan od trenutačnog stanja do cilja.*
+
+<Alert variant="info">
+Detalj koji iznenađuje ljude: *F.E.A.R.* je i dalje koristio konačni automat. Orkinovo predavanje na GDC-u 2006., *Three States and a Plan*, opisuje FSM sa samo **tri** stanja (`Goto`, `Animate`, `UseSmartObject`) koji izvršava sve što planer proizvede. FSM nije nestao; smanjio se na maleni, generički izvršitelj, a logika odlučivanja preselila se u planer.
+</Alert>
+
+---
+
+## 3. Anatomija GOAP-a u igri *F.E.A.R.*
+
+Tri strukture podataka nose cijeli sustav.
+
+![Arhitekturni dijagram toka GOAP pipelinea po agentu koji prikazuje kako Senzori pune Stanje svijeta i Selektor ciljeva u A* Planeru podržanom Bibliotekom akcija, isporučujući Red plana minimalnom Izvršitelju FSM-a s tri stanja i Svijetu igre, uz povratnu petlju ponovnog planiranja](../../../assets/blog/fear-goap/2.webp)
+*Slika 2: GOAP pipeline po agentu. Senzori upisuju stanje svijeta, bira se cilj, planer proizvodi niz akcija, a minimalni izvršitelj ga pokreće.*
+
+### 3.1 Stanje svijeta (World State)
+
+Stanje svijeta je agentov *simbolički* pogled na situaciju: skup činjenica, pri čemu je svaka atribut s malom vrijednošću (obično boolean ili enum). U Orkinovu dizajnu to je kompaktan niz fiksne veličine od parova atribut/vrijednost, što kopiranje i usporedbu stanja čini dovoljno jeftinim da se izvodi tisućama puta tijekom pretrage.
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="world_state.hpp"
+  code={`enum class Key : uint8_t {
+  WeaponLoaded, AtCover, CoverAvailable, TargetVisible,
+  TargetDead, UnderFire, InFormation, FlankRouteOpen, Armed,
+  KEY_COUNT
+};
+
+struct Fact { Key key; uint8_t value; };      // vrijednost: bool ili mali enum
+
+struct WorldState {
+  uint8_t v[(int)Key::KEY_COUNT];             // fiksna veličina: jeftino za kopiranje
+  bool satisfies(const WorldState& goal, uint64_t careMask) const {
+    for (int i = 0; i < (int)Key::KEY_COUNT; ++i)
+      if ((careMask >> i) & 1 && v[i] != goal.v[i]) return false;
+    return true;
+  }
+};`}
+/>
+
+Ovdje su važne dvije dizajnerske točke:
+
+1. **Stanje je apstrakcija, a ne zrcalo svijeta igre.** Raycastovi, upiti nad navmeshem i podaci o odredu su *senzori* koji periodično upisuju u te simbole. Planer nikad ne radi raycastove. Upravo to pretragu nad njim čini izvedivom.
+2. **Cilj je djelomična dodjela.** Cilj poput `TargetDead = true` ne brine ni o čemu drugom. Moraju se podudarati samo ključevi koje cilj spominje, što predstavlja gornji `careMask`.
+
+### 3.2 Ciljevi (Goals)
+
+Svaki cilj je željeno stanje svijeta plus funkcija **relevantnosti** koja vraća ocjenu na temelju trenutačnog konteksta. Tipični ciljevi za vojnika: `KillTarget`, `Patrol`, `Dodge`, `TakeCover`, `Investigate`, `Reload`.
+
+Tijekom izvođenja skup ciljeva kontinuirano se evaluira i pobjeđuje najrelevantniji cilj. `Patrol` vraća nisku konstantu. `TakeCover` raste kad je postavljen `UnderFire`, a `AtCover` nije. `KillTarget` raste čim je poznat cilj. Prioriteti se stoga *mijenjaju s kontekstom* bez ikakvog eksplicitnog prijelaza između njih. Ako planer ne može pronaći plan za glavni cilj, sustav prelazi na sljedeći najrelevantniji cilj.
+
+### 3.3 Akcije (Actions)
+
+Akcija je mala, samostalna cjelina sa četiri dijela:
+
+| Dio | Značenje | Primjer: `AttackFromCover` |
+|---|---|---|
+| **Preduvjeti (Preconditions)** | Stanje svijeta koje mora vrijediti za izvršavanje | `AtCover = true`, `WeaponLoaded = true`, `TargetVisible = true` |
+| **Učinci (Effects)** | Promjene stanja svijeta po završetku | `TargetDead = true` |
+| **Cijena (Cost)** | Skalar koji koristi pretraga | niska ako je već u poziciji |
+| **Ponašanje pri izvođenju** | Što izvršitelj zapravo radi | reproducira animaciju, puca iz oružja |
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="actions.hpp"
+  code={`struct Action {
+  const char* name;
+  WorldState  pre;   uint64_t preMask;    // mora biti istinito za pokretanje
+  WorldState  eff;   uint64_t effMask;    // što postaje istinito
+  float       baseCost;
+  virtual float cost(const Context& c) const { return baseCost; }
+  virtual bool  contextValid(const Context& c) const { return true; }
+};
+
+// Reload:           pre: { Armed }                  eff: { WeaponLoaded }
+// GotoCover:        pre: { CoverAvailable }         eff: { AtCover }
+// AttackFromCover:  pre: { AtCover, WeaponLoaded }  eff: { TargetDead }
+// FlipTableCover:   pre: { TableNearby }            eff: { AtCover }   // smart object
+// SuppressFire:     pre: { WeaponLoaded }           eff: { TargetSuppressed }`}
+/>
+
+Primijetite da `FlipTableCover` i `GotoCover` imaju **isti učinak**. Planeru je svejedno kojeg će odabrati; bira prema cijeni i prema tome jesu li preduvjeti trenutačno zadovoljivi. Tako prevrtanje stola postaje prvorazredna taktička opcija umjesto skriptiranog trenutka.
+
+### 3.4 Odvajanje i cijena
+
+Nijedna akcija ne referencira drugu akciju. Nigdje ne postoji brid `Reload -> GotoCover`. Akcije referenciraju samo *simbole stanja svijeta*, a redoslijed proizlazi iz toga koji učinci zadovoljavaju koje preduvjete.
+
+Posljedice:
+
+- **Modularnost.** Dizajner dodaje `ThrowGrenade` s `pre: {HasGrenade, TargetVisible}` i `eff: {TargetFlushed}`. Nijedna postojeća akcija se ne uređuje. Svaki plan kojem to koristi odsada će je koristiti.
+- **Ponašanje po arhetipu iz jednog bazena.** Različite vrste neprijatelja samo su različiti *podskupovi* iste biblioteke akcija. Uklonite `FlipTableCover` teškom vojniku i nikad neće koristiti stolove.
+- **Cijena kao poluga za podešavanje.** Cijena usmjerava planer među valjanim alternativama. U objavljenoj igri većina cijena bile su autorske konstante; sustav cijene može učiniti i *dinamičnima*, na primjer `GotoCover::cost = pathDistance(cover) * (1 + threatAtCover)`, tako da se najjeftinija opcija mijenja kako se borba mijenja.
+
+<Alert variant="info">
+Cijena ne bira samo između jednakih opcija. Postavljanje `Flank` akcije tek nešto jeftinijom od `AdvanceFrontal` kad je bočni put otvoren čini bočni napad *zadanim* ponašanjem bez ijednog pravila specifičnog za bočni napad. Podešavanje ponašanja na ovaj način bliže je ugađanju težina nego pisanju logike.
+</Alert>
+
+---
+
+## 4. A* pretraga kroz prostor akcija
+
+### 4.1 Što je zapravo graf pretrage
+
+Kad ljudi čuju „A* u AI-ju igara“, pomisle na točke rute (waypoints) na navigacijskoj mreži. GOAP koristi isti algoritam nad potpuno drukčijim grafom:
+
+| | Navigacijski A* | A* za planiranje |
+|---|---|---|
+| Čvor | Pozicija na navmeshu | Stanje svijeta |
+| Brid | Prohodna veza | Akcija (primjenjiva ako vrijede preduvjeti) |
+| Cijena brida | Udaljenost / teren | Cijena akcije |
+| Test cilja | Dosegnuta ciljna pozicija | Stanje zadovoljava cilj |
+| Heuristika | Euklidska udaljenost | Broj nezadovoljenih činjenica cilja |
+
+Algoritam je identičan: održavati otvoreni skup (open set) uređen prema `f = g + h`, proširiti najbolji čvor i ponoviti. Mijenjaju se samo definicije čvorova i bridova (Hart, Nilsson i Raphael, 1968).
+
+### 4.2 Regresivna pretraga
+
+Planiranje može ići unaprijed (od trenutačnog stanja primjenjivati valjane akcije) ili **unatrag** (od cilja tražiti akcije čiji *učinci* zadovoljavaju nezadovoljene činjenice cilja, a zatim te činjenice zamijeniti *preduvjetima* akcije). Orkinova formulacija pretražuje unatrag, od cilja prema trenutačnom stanju svijeta. Intuitivno, pretraga unatrag ima mali faktor grananja jer se razmatraju samo akcije koje doprinose još nezadovoljenoj činjenici.
+
+Razrađeni trag za cilj `TargetDead = true`, polazeći od `{AtCover=false, WeaponLoaded=false, Armed=true, CoverAvailable=true}`:
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="plan_trace.txt"
+  code={`nezadovoljeno: { TargetDead }
+  <- AttackFromCover  (eff: TargetDead)
+     novo nezadovoljeno: { AtCover, WeaponLoaded, TargetVisible }
+
+  <- GotoCover        (eff: AtCover)          cijena 3.0
+     novo nezadovoljeno: { WeaponLoaded, TargetVisible, CoverAvailable }
+  <- Reload           (eff: WeaponLoaded)     cijena 1.5
+     novo nezadovoljeno: { TargetVisible, CoverAvailable, Armed }
+
+  sve preostale činjenice već su istinite u trenutačnom stanju  -> test cilja prolazi
+
+plan (redoslijed izvođenja): Reload -> GotoCover -> AttackFromCover
+ukupna cijena: 1.5 + 3.0 + AttackFromCover.cost`}
+/>
+
+![Dijagram pretrage unatrag koji se čita zdesna nalijevo od cilja TargetDead kroz nezadovoljena podciljna stanja svijeta pomoću GotoCover i Reload do zelenog podudarnog početnog stanja, uz odrezanu granu FlipTableCover i odabrani put označen jantarno](../../../assets/blog/fear-goap/3.webp)
+*Slika 3: Regresivna A\* pretraga od cilja. Čvorovi su skupovi nezadovoljenih činjenica, bridovi su akcije; najjeftiniji valjani put je istaknut.*
+
+Kad bi `CoverAvailable` bio lažan, `GotoCover` ne bi bio dopušten, pretraga bi isprobala `FlipTableCover` ili odustala od te grane, a ako bi sve propalo, selektor ciljeva vratio bi se na sljedeći najrelevantniji cilj.
+
+### 4.3 Izvođenje i ponovno planiranje
+
+Plan nije obveza. Pri svakom ažuriranju izvršitelj provjerava vrijede li preduvjeti *trenutačne* akcije i nije li svijet poništio kasnije korake. Ako igrač ubije osobu iza stola za zaklon, vrata su blokirana ili je oružje izbijeno, plan se odbacuje i traži se novi. Tu leži robusnost GOAP-a u odnosu na FSM: nepredviđena situacija nije neobrađeni prijelaz, nego jednostavno novi problem planiranja.
+
+### 4.4 Emergentno ponašanje odreda i što se zapravo događa
+
+Poznati efekt „koordiniraju se“ ima dva sastojka i vrijedi ih precizno navesti:
+
+1. **Pojedinačni planeri** od kojih svaki rješava svoj problem.
+2. **Sloj na razini odreda (squad layer)** koji dijeli taktičke informacije i dodjeljuje ciljeve ili uloge (primjerice, određuje tko napreduje, tko vrši potiskivanje, tko ide u bočni napad) koristeći dodjelu po utorima (slotovima) oko pozicije igrača.
+
+Agenti ne pregovaraju jedni s drugima. Sloj odreda svakome daje *cilj*; svaki agent planira svoj put do njega koristeći vlastito stanje svijeta i vlastite cijene.
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="squad.cpp"
+  code={`// Sloj odreda: izvodi se na niskoj frekvenciji, upisuje ciljeve, ne nizove akcija
+void Squad::assignRoles(const ThreatInfo& t) {
+  auto ranked = rankBySuitability(members, t.position);   // udaljenost, linija vidljivosti, streljivo
+  ranked[0].setGoal(Goal::SuppressTarget);                // prikovava igrača
+  ranked[1].setGoal(Goal::FlankTarget);                   // želi: FlankPositionReached
+  for (auto i = 2; i < ranked.size(); ++i)
+    ranked[i].setGoal(Goal::KillTarget);                  // zadani pritisak
+}
+
+// Plan agenta 0: [Reload] -> [FlipTableCover] -> [SuppressFire]
+// Plan agenta 1: [GotoFlankRoute] -> [MoveAlongRoute] -> [AttackFromCover]
+// Plan agenta 2: [GotoCover] -> [AttackFromCover]
+//
+// Nema skripte za susret. Isti assignRoles() vrti se u skladištu,
+// hodniku ili uredu. Prostorija isporučuje drukčije činjenice
+// (stolove, rute, zaklon); planovi se u skladu s tim razlikuju.`}
+/>
+
+![Taktički tlocrt odozgo koji prikazuje sloj odreda kako dodjeljuje ciljeve Suppress, Flank i Kill trima agentima s neovisnim planovima akcija oko prevrnutog stola, bočne rute i zaklona prema igraču](../../../assets/blog/fear-goap/4.webp)
+*Slika 4: Koordinacija odreda. Jedna dodjela uloga, tri neovisno isplanirana ponašanja; prevrtanje stola, bočna ruta i odabir zaklona dolaze iz podataka prostorije, a ne iz skripti.*
+
+<Alert variant="warning">
+**Još jedna zabluda.** Radijska komunikacija („Bočni napad!“, „Pokrivaj me!“) zvuči kao da agenti razgovaraju i zajedno planiraju. Nije tako. Dijalog je narativni sloj koji najavljuje ciljeve i korake plana kako bi *igrač* mogao pročitati situaciju. To je odličan dizajn jer simbolički sustav čini čitljivim, ali sama koordinacija proizlazi iz dodjele uloga i planiranja po agentu.
+</Alert>
+
+---
+
+## 5. Arhitektonski kompromisi i zašto je to i dalje važno
+
+### 5.1 Cijene GOAP-a
+
+| Područje | Što može poći po zlu | Uobičajena ublažavanja |
+|---|---|---|
+| **Režija planiranja** | Vrijeme pretrage raste s faktorom grananja i dubinom plana; skokovi mogu probiti budžet kadra | Malo simboličko stanje, ograničavanje duljine plana, raspodjela planiranja kroz kadrove (*time-slicing*), keširanje planova |
+| **Kvaliteta heuristike** | Slaba heuristika širi mnogo čvorova; nedopustiva heuristika vraća suboptimalne planove | Brojanje nezadovoljenih činjenica; ugađanje cijena umjesto heuristike |
+| **Kvaliteta osmišljavanja (authoring)** | Jedan nemaran preduvjet ili propušten učinak daje planove koji izgledaju apsurdno | Strogo imenovanje simbola, provjera svake akcije u odnosu na skup simbola, jedinični testovi nad planovima |
+| **Debugiranje emergentnosti** | „Zašto je to učinio?“ nema jednu liniju koda kao odgovor | Bilježenje cilja, plana, cijena i stanja svijeta pri svakom ponovnom planiranju; vizualizacija planova unutar motora |
+| **Učestalo ponovno planiranje (*thrash*)** | Bučni senzori stalno prebacuju činjenice naprijed-natrag pa agenti neprestano mijenjaju planove | Histereza na senzorima, minimalno vrijeme obveze po planu |
+| **Predvidljivost za dizajnere** | Teško je zajamčiti *određeni* trenutak | Korištenje skriptiranog ponašanja ili direktiva na razini odreda gdje je autorska kontrola važna |
+
+### 5.2 Zašto studiji uparuju GOAP s drugim strukturama
+
+- **Behavior treeji** su bolji kad se ponašanje uglavnom sastoji od *unaprijed osmišljenih nizova s uvjetima* i kad dizajneri trebaju vidjeti i prilagođavati tijek. Mnogi timovi koriste BT za izvršavanje iz trenutka u trenutak, a planer (ili sustav korisnosti) za odabir ciljeva visoke razine.
+- **Hijerarhijske mreže zadataka (HTN)** zamjenjuju slijepu pretragu unaprijed osmišljenim rastavljanjem složenih zadataka na podzadatke. One ograničavaju prostor pretrage, što planove čini predvidljivijima i jeftinijima, po cijenu više ručno izrađene strukture. *Killzone 2* je najpoznatiji objavljeni primjer.
+- **Utility AI** dobro upravlja kontinuiranim bodovanjem opcija i prirodno se uklapa u korak relevantnosti ciljeva u GOAP-u.
+
+To nisu toliko konkurenti koliko različite točke na spektru između ručno osmišljenog i dobivenog pretragom.
+
+### 5.3 Zaključak
+
+Trajna lekcija igre *F.E.A.R.* nije „koristite GOAP“. To je skup načela koja vrijede za svaki sustav koji radi u dinamičnom okruženju:
+
+1. **Deklarirajte ciljeve, ne postupke.** Navedite što mora biti istinito i pustite sustav da pronađe put.
+2. **Odvojite jedinice ponašanja.** Komponente koje komuniciraju samo kroz zajedničko stanje mogu se dodavati, uklanjati i ponovno kombinirati bez diranja jedna druge.
+3. **Pretraga pobjeđuje nabrajanje.** Planer rješava kombinacije koje niste zapisali; graf stanja pokriva samo one koje jeste.
+4. **Neka izvršitelj bude jednostavan.** Tri stanja FSM-a bila su dovoljna jer je inteligencija živjela u planeru.
+5. **Učinite zaključivanje čitljivim.** Prikazivanje namjere plana igraču (i programerima kroz tragove) pretvara skrivenu logiku u vidljivu značajku.
+
+Moderne pucačine uglavnom imaju bolju animaciju, bolje navmeshe i više sadržaja. Ono što im često nedostaje jest arhitektura koja nepredviđenu situaciju tretira kao normalan ulaz za planiranje. To, a ne grafika, razlog je zašto okršaj u hodniku iz 2005. i dalje može djelovati pametnije.
+
+---
+
+## Reference i dodatno čitanje
+
+- **Jeff Orkin (GDC 2006).** <a href="https://www.gamedevs.org/uploads/three-states-plan-ai-of-fear.pdf" target="_blank" rel="noopener noreferrer">*Three States and a Plan: The A.I. of F.E.A.R.*</a>. Glavni izvor za izvršitelj s tri stanja, strukturu ciljeva i akcija te integraciju planera.
+- **Jeff Orkin.** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Goal-Oriented Action Planning (GOAP) resource page*</a>. Prikupljeni radovi, slajdovi i članci o GOAP-u u igri *F.E.A.R.* i kasnijim projektima.
+- **Jeff Orkin (2004).** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Symbolic Representation of Game World State: Toward Real-Time Planning in Games*</a>. Radionica AAAI Challenges in Game AI; argumentacija za kompaktno simboličko stanje svijeta.
+- **Jeff Orkin (2003).** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Applying Goal-Oriented Action Planning to Games*</a>. U knjizi *AI Game Programming Wisdom 2*, Charles River Media; pokriva dizajn planera i sloj na razini odreda (squad layer).
+- **Hart, Nilsson & Raphael (1968).** <a href="https://doi.org/10.1109/TSSC.1968.300136" target="_blank" rel="noopener noreferrer">*A Formal Basis for the Heuristic Determination of Minimum Cost Paths*</a>. Izvorni rad o A* algoritmu, IEEE Transactions on Systems Science and Cybernetics.
+- **Fikes & Nilsson (1971).** <a href="https://doi.org/10.1016/0004-3702(71)90010-5" target="_blank" rel="noopener noreferrer">*STRIPS: A New Approach to the Application of Theorem Proving to Problem Solving*</a>. Podrijetlo modela akcija s preduvjetima i učincima koji GOAP nasljeđuje.
+- **Erol, Hendler & Nau (1994).** <a href="https://aaai.org/papers/01123-aaai94-173-htn-planning-complexity-and-expressivity/" target="_blank" rel="noopener noreferrer">*HTN Planning: Complexity and Expressivity*</a>. Zbornik AAAI-94; formalna podloga za planiranje pomoću hijerarhijskih mreža zadataka.
+- **Champandard, Straatman & Verweij (2009).** <a href="https://www.guerrilla-games.com/read/killzone-2-multiplayer-bots" target="_blank" rel="noopener noreferrer">*Killzone 2 Multiplayer Bots*</a>. Game AI Conference / Guerrilla Games; kako je Guerrilla primijenila planiranje hijerarhijskim mrežama zadataka (HTN) u objavljenoj pucačini.
+- **Isla (2005).** <a href="https://www.gdcvault.com/" target="_blank" rel="noopener noreferrer">*Handling Complexity in the Halo 2 AI*</a>. GDC; protuteža temeljena na behavior treejima iz istog razdoblja. Potražite predavanje u arhivi GDC Vault.
+
+---
+
+## Tehnički pojmovnik
+
+| Pojam | Definicija |
+|---|---|
+| **A\* pretraga** | Pretraga grafova po najboljem kandidatu (best-first) koja čvorove sortira prema `f = g + h` (dosadašnja cijena plus heuristička procjena do cilja). |
+| **Akcija (Action)** | Atomarno ponašanje definirano preduvjetima, učincima i cijenom. |
+| **Behavior tree (BT)** | Stablo upravljačkih i zadatnih čvorova koje se evaluira u svakom *ticku* radi odabira ponašanja; pogoduje unaprijed osmišljenim nizovima. |
+| **Faktor grananja (Branching factor)** | Prosječan broj nasljednika po čvoru pretrage; glavni pokretač cijene planiranja. |
+| **Cijena (Cost)** | Skalarna težina na akciji koja usmjerava planer među valjanim alternativama. |
+| **Učinak (Effect)** | Promjena koju akcija čini u stanju svijeta po završetku. |
+| **FSM (konačni automat)** | Model s fiksnim skupom stanja i eksplicitnim prijelazima među njima. |
+| **GOAP** | Goal-Oriented Action Planning: odabir cilja, a zatim pretraga za nizom akcija koji ga ostvaruje. |
+| **Cilj (Goal)** | Djelomična dodjela činjenica stanja svijeta koje agent želi da budu istinite, uz ocjenu relevantnosti. |
+| **Heuristika (Heuristic)** | Procjena preostale cijene do cilja koja se koristi za usmjeravanje pretrage. |
+| **HTN** | Hierarchical Task Network: planiranje rastavljanjem složenih zadataka na podzadatke putem definiranih metoda. |
+| **Preduvjet (Precondition)** | Uvjet stanja svijeta koji mora vrijediti prije nego što se akcija smije izvršiti. |
+| **Regresivna pretraga** | Planiranje unatrag od cilja zamjenom nezadovoljenih činjenica preduvjetima akcija koje ih ostvaruju. |
+| **Relevantnost (Relevance)** | Ocjena ovisna o kontekstu koja određuje koji se cilj trenutačno slijedi. |
+| **Ponovno planiranje (Replanning)** | Odbacivanje plana i ponovna pretraga kad ga izvršavanje poništi. |
+| **Smart object** | Objekt u svijetu koji nosi animaciju i logiku za to kako agenti s njim stupaju u interakciju (primjerice, stol koji se može prevrnuti). |
+| **STRIPS** | Formalizam planiranja iz 1971. koji koristi preduvjete i učinke; prethodnik modela akcija u GOAP-u. |
+| **Utility AI** | Pristup odlučivanju koji boduje opcije kontinuiranim funkcijama i bira onu s najvećom vrijednošću. |
+| **Stanje svijeta (World state)** | Kompaktan simbolički skup činjenica koji predstavlja agentov trenutačni pogled na situaciju. |

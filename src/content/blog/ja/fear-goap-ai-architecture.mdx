@@ -1,0 +1,323 @@
+---
+title: "なぜ『F.E.A.R.』（2005年）のAIは現代のシューターよりも賢いのか"
+description: "『F.E.A.R.』（2005年）のAIの内部構造：ワールドステート、ゴール、アクション、アクション空間でのA*探索と、GOAPが脆いステートマシンを上回る理由。"
+publishedAt: "2026-12-11"
+author: "Luka Piplica"
+tags: ["game-ai", "goap", "ai-planning", "a-star", "game-architecture", "game-engineering"]
+featured: true
+locale: ja
+image: "../../../assets/blog/fear-goap/featured.webp"
+imageAlt: "『F.E.A.R.』のアルマ・ウェイドが金橙色のオーラに包まれたダークモードのプロモーションアートワーク"
+---
+
+import { Alert } from '@/components/ui/feedback/Alert';
+import CodeBlock from '../../../components/ui/content/CodeBlock/CodeBlock.astro';
+
+## 1. 導入：現代のゲームAIにおけるパラドックス
+
+現行世代のシューターは、濡れたアスファルト上のサブピクセル単位のスペキュラハイライトを描画し、マズルフラッシュのレイトレーシングを部屋中に走らせ、あらゆるリロードアニメーションをモーションキャプチャで収録できる。そして敵は遮蔽物（カバーポイント）へ走り込み、40秒前とまったく同じ「覗き込み（peek）」アニメーションを再生し、手榴弾を投げ込むまでそこに留まり続ける。
+
+この差は予算の問題ではない。アーキテクチャの問題である。ビジュアルの忠実度はハードウェアとアートチームの人員規模に応じてスケールする。説得力のある戦術的行動は、意思決定システムが*誰も作り込んでいない状況*をどう扱うかに応じてスケールする。
+
+『F.E.A.R.』（Monolith Productions、2005年）が今も定番の基準点であり続けるのは、たった一つの設計判断によるものだ。AIは*各状況で何をすべきか*を保存していない。代わりに、*アクションが合法となるために世界がどのような状態であるべきか*、*その後に世界がどのような状態になるか*、そして*エージェントが現在何を望んでいるか*を保存している。そのうえでプランナーが実行時に両者を繋ぐシーケンスを探索する。これがJeff OrkinのGoal-Oriented Action Planning（GOAP）システムであり、2005年のPCハードウェア（そして後に第7世代コンソール）上で動作していた。
+
+本記事では、そのシステムが実行時にどのように機能するのか、一般的な語られ方のどこが誤っているのか、そしてどのようなコストがかかるのかを解説する。
+
+<Alert variant="warning">
+**よくある誤解。** GOAPは機械学習ではない。学習データも、ニューラルネットワークも、学習済み方策もない。それはヒューリスティックなグラフ探索を伴う古典的な記号プランニング（STRIPSの系譜）である。生成されるすべての行動は、作成されたアクション、ゴール、コスト、そして現在のワールドステートによって完全に決定される。その決定論的な性質こそが、デバッグ可能である理由そのものだ。
+</Alert>
+
+---
+
+## 2. FSM vs. GOAP：硬直した状態遷移を超えて
+
+### 2.1 有限状態機械（FSM）とその破綻パターン
+
+シューターAIのデフォルトのアーキテクチャは有限状態機械（finite state machine）である。つまり、名前付きの状態の集合と明示的な遷移テーブルだ。
+
+| 状態 | 突入条件 | 退出遷移 |
+|---|---|---|
+| `Idle` | スポーン / N秒間ターゲットを見失う | 音や視認で -> `Alert` |
+| `Alert` | 何かを聞いた | 視認で -> `Attack`、タイムアウトで -> `Idle` |
+| `Attack` | 視線が通っている | 体力低下で -> `Flee`、視線喪失で -> `Alert` |
+| `Flee` | 体力が閾値未満 | N秒後に -> `Idle` |
+
+状態が4つであれば作成しやすく読みやすい。しかし、すぐに破綻する。
+
+- **遷移の増加。** 新しい状態が追加されるたびに、既存の各状態との間に行き来するエッジが必要になり得る。`TakeCover`、`Reload`、`Flank`、`Suppress` を追加すると、状態は4つから8つへ、エッジは数本から数十本へと増える。デザイナーが考慮すべき*相互作用*の数はおよそ二次関数的に増加する。
+- **未処理のエッジケース。** エージェントが `Flee` 状態にあり、閉まりつつあるドアで経路が塞がれ、さらにプレイヤーに視線が通っている場合はどうなるか。そのエッジを誰も書いていなければ、エージェントは立ち往生するか、フレームごとに2つの状態の間を行ったり来たりして振動する。
+- **コンテキストがグラフ内に存在する。** 「被弾しておらず、かつカバーが利用可能な場合のみリロードする」という条件は、リロード可能なすべての状態において遷移ガードとして記述しなければならない。同じルールが重複し、コピー同士が次第に食い違っていく。
+- **部屋単位の作成。** フランキングを実現するために、デザイナーは遭遇戦ごとにスクリプトを組む。それはその部屋でしか機能せず、他の場所では機能しない。
+
+### 2.2 GOAP：*どのように*から*何を*へ
+
+GOAPはエージェントが問いかける質問を変える。FSMは*「自分は状態Xにあり、イベントYが起きた。どの状態へ行くべきか？」*と問う。GOAPは*「世界に条件Gを満たしてほしい。ここからそこへ至る利用可能なアクションのシーケンスはどれか？」*と問う。
+
+| | FSM | GOAP |
+|---|---|---|
+| 行動の定義元 | 遷移グラフ | ゴール ＋ アクションの事前条件／効果 |
+| 順序の決定タイミング | 作成時（オーサリング時） | 実行時、探索による決定 |
+| 行動の追加 | ノード ＋ 関連ノードへのエッジを追加 | 事前条件と効果を持つアクションを1つ追加 |
+| 失敗時の処理 | 明示的なエッジが必要 | プランを無効化し、再計画（replan） |
+| デバッグ成果物 | 状態トレース（state trace） | プラントレース（ゴール、選択されたアクション、コスト） |
+
+![左側に密集した遷移矢印を持つ5状態の有限状態機械、右側に現在状態からゴールまでのGoal-Oriented Action Planningシーケンスを対比させた分割技術比較図](../../../assets/blog/fear-goap/1.webp)
+*図1：左側は手作業で結線された遷移と未処理エッジを持つFSM。右側は実行時に現在状態からゴールまでのプランを導出するGOAP。*
+
+<Alert variant="info">
+多くの人が驚く細部がある。『F.E.A.R.』は依然として有限状態機械を使っていた。OrkinのGDC 2006講演『Three States and a Plan』では、プランナーが生成したものを何でも実行する、わずか**3つ**の状態（`Goto`、`Animate`、`UseSmartObject`）を持つFSMが説明されている。FSMが消えたわけではない。小さく汎用的な実行器へと縮小し、意思決定ロジックがプランナーへ移ったのだ。
+</Alert>
+
+---
+
+## 3. 『F.E.A.R.』におけるGOAPの解剖
+
+3つのデータ構造がシステム全体を支えている。
+
+![センサーがワールドステートとゴールセレクターをアクションライブラリに裏付けられたA*プランナーへ送り、最小限の3状態エグゼキュータFSMとゲームワールドへプランキューを出力し、再計画フィードバックループを備えるエージェント単位のGOAPパイプラインのアーキテクチャフロー図](../../../assets/blog/fear-goap/2.webp)
+*図2：エージェント単位のGOAPパイプライン。センサーがワールドステートを書き込み、ゴールが選択され、プランナーがアクションシーケンスを生成し、最小限のエグゼキュータがそれを実行する。*
+
+### 3.1 ワールドステート（World State）
+
+ワールドステートは状況に対するエージェントの*記号的*な見方であり、事実の集合である。各事実は属性と小さな値（通常は真偽値または列挙型）から成る。Orkinの設計では、属性と値のペアからなるコンパクトで固定サイズの配列となっており、探索中に何千回実行しても状態のコピーや比較を十分安価に保てる。
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="world_state.hpp"
+  code={`enum class Key : uint8_t {
+  WeaponLoaded, AtCover, CoverAvailable, TargetVisible,
+  TargetDead, UnderFire, InFormation, FlankRouteOpen, Armed,
+  KEY_COUNT
+};
+
+struct Fact { Key key; uint8_t value; };      // 値：bool または小さな enum
+
+struct WorldState {
+  uint8_t v[(int)Key::KEY_COUNT];             // 固定サイズ：コピーが安価
+  bool satisfies(const WorldState& goal, uint64_t careMask) const {
+    for (int i = 0; i < (int)Key::KEY_COUNT; ++i)
+      if ((careMask >> i) & 1 && v[i] != goal.v[i]) return false;
+    return true;
+  }
+};`}
+/>
+
+ここで重要な設計上のポイントが2つある。
+
+1. **ステートは抽象化であり、ゲームワールドの鏡ではない。** レイキャスト、ナビメッシュクエリ、分隊データは、これらのシンボルへ定期的に書き込む*センサー*である。プランナーは決してレイキャストを行わない。それこそが探索を現実的な計算量に収めている理由だ。
+2. **ゴールは部分的な割り当てである。** `TargetDead = true` のようなゴールは、それ以外の要素を気にしない。一致する必要があるのはゴールが言及しているキーだけであり、それが上記の `careMask` が表しているものだ。
+
+### 3.2 ゴール（Goals）
+
+各ゴールは望ましいワールドステートに加えて、現在のコンテキストからスコアを返す**関連度（relevance）**関数を持つ。兵士における典型的なゴールは `KillTarget`、`Patrol`、`Dodge`、`TakeCover`、`Investigate`、`Reload` である。
+
+実行時にはゴール集合が継続的に評価され、最も関連度の高いゴールが勝つ。`Patrol` は低い定数を返す。`TakeCover` は `UnderFire` が立っており `AtCover` が立っていないときに上昇する。`KillTarget` はターゲットが判明したときに上昇する。そのため、優先度は明示的な遷移なしに*コンテキストに応じて変化*する。最上位のゴールに対してプランナーがプランを見つけられない場合、システムは次の最も関連度の高いゴールへフォールスルーする。
+
+### 3.3 アクション（Actions）
+
+アクションは4つの要素を持つ小さく自己完結した単位である。
+
+| 要素 | 意味 | 例：`AttackFromCover` |
+|---|---|---|
+| **事前条件（Preconditions）** | 実行するために成り立っていなければならないワールドステート | `AtCover = true`、`WeaponLoaded = true`、`TargetVisible = true` |
+| **効果（Effects）** | 完了時にワールドステートへ加わる変化 | `TargetDead = true` |
+| **コスト（Cost）** | 探索で使われるスカラー値 | すでに定位置にいる場合は低い |
+| **実行時振る舞い** | エグゼキュータが実際に行う処理 | アニメーション再生、武器の発射 |
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="actions.hpp"
+  code={`struct Action {
+  const char* name;
+  WorldState  pre;   uint64_t preMask;    // 実行するために true である必要がある条件
+  WorldState  eff;   uint64_t effMask;    // true になる状態
+  float       baseCost;
+  virtual float cost(const Context& c) const { return baseCost; }
+  virtual bool  contextValid(const Context& c) const { return true; }
+};
+
+// Reload:           pre: { Armed }                  eff: { WeaponLoaded }
+// GotoCover:        pre: { CoverAvailable }         eff: { AtCover }
+// AttackFromCover:  pre: { AtCover, WeaponLoaded }  eff: { TargetDead }
+// FlipTableCover:   pre: { TableNearby }            eff: { AtCover }   // スマートオブジェクト
+// SuppressFire:     pre: { WeaponLoaded }           eff: { TargetSuppressed }`}
+/>
+
+`FlipTableCover` と `GotoCover` が**同じ効果**を持っている点に注目してほしい。プランナーはどちらを使うかを気にしない。コストと、現時点で事前条件を満たせるかによって選ぶ。こうして机をひっくり返すことが、スクリプト化された演出ではなく、第一級の戦術的選択肢になるのだ。
+
+### 3.4 疎結合とコスト
+
+どのアクションも他のアクションを参照しない。`Reload -> GotoCover` のようなエッジはどこにも存在しない。アクションが参照するのは*ワールドステートのシンボル*だけであり、シーケンスはどの効果がどの事前条件を満たすかによって自然に導かれる。
+
+結果として次の特徴が生まれる。
+
+- **モジュール性。** デザイナーが `pre: {HasGrenade, TargetVisible}` と `eff: {TargetFlushed}` を持つ `ThrowGrenade` を追加する。既存のアクションは一切編集しない。それによって恩恵を受けるあらゆるプランが、今後そのアクションを使うようになる。
+- **単一プールからのアーキタイプ別振る舞い。** 異なる敵タイプは、同じアクションライブラリの単なる異なる*サブセット*にすぎない。重装兵から `FlipTableCover` を外せば、二度と机を使わなくなる。
+- **調整つまみとしてのコスト。** コストは妥当な選択肢の間でプランナーを誘導する。出荷版ゲームではほとんどのコストが作者定義の定数だったが、たとえば `GotoCover::cost = pathDistance(cover) * (1 + threatAtCover)` のようにコストを*動的*にすることもでき、戦闘の変化に応じて安価な選択肢が変化する。
+
+<Alert variant="info">
+コストは同等の選択肢を選ぶためだけにあるわけではない。フランク経路が開いているときに `Flank` のコストを `AdvanceFrontal` よりわずかに低く設定すれば、フランク専用ルールを1つも書かなくてもフランキングが*デフォルト*の行動になる。このように振る舞いを調整するのは、ロジックを書くというよりも重みを調整することに近い。
+</Alert>
+
+---
+
+## 4. アクション空間におけるA*探索
+
+### 4.1 探索グラフの実体
+
+「ゲームAIにおけるA*」と聞いて多くの人が思い浮かべるのは、ナビゲーションメッシュ上のウェイポイントだろう。GOAPは同じアルゴリズムをまったく異なるグラフ上で使用する。
+
+| | ナビゲーションA* | プランニングA* |
+|---|---|---|
+| ノード | ナビメッシュ上の位置 | ワールドステート |
+| エッジ | 歩行可能な接続 | アクション（事前条件が成り立つ場合に適用可能） |
+| エッジコスト | 距離／地形 | アクションコスト |
+| ゴール判定 | 目標位置への到達 | ステートがゴールを満たすか |
+| ヒューリスティック | ユークリッド距離 | 未充足のゴール事実の数 |
+
+アルゴリズム自体は同一である。`f = g + h` で順序付けられたオープンセットを維持し、最良のノードを展開し、繰り返す。変わるのはノードとエッジの定義だけだ（Hart, Nilsson & Raphael, 1968）。
+
+### 4.2 後退探索（Regressive search）
+
+プランニングは前方探索（現在のステートから合法なアクションを適用する）でも、**後退探索（backward）**（ゴールから出発し、その*効果*が未充足のゴール事実を満たすアクションを見つけ、それらの事実をアクションの*事前条件*に置き換える）でも実行できる。Orkinの定式化はゴールから現在のワールドステートへ向かって後退探索を行う。直感的には、まだ満たされていない事実に寄与するアクションだけが考慮されるため、後退探索は分岐係数（branching factor）が小さくなる。
+
+`{AtCover=false, WeaponLoaded=false, Armed=true, CoverAvailable=true}` から出発し、`TargetDead = true` をゴールとするトレース例は以下の通り。
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="plan_trace.txt"
+  code={`未充足: { TargetDead }
+  <- AttackFromCover  (eff: TargetDead)
+     新たな未充足: { AtCover, WeaponLoaded, TargetVisible }
+
+  <- GotoCover        (eff: AtCover)          コスト 3.0
+     新たな未充足: { WeaponLoaded, TargetVisible, CoverAvailable }
+  <- Reload           (eff: WeaponLoaded)     コスト 1.5
+     新たな未充足: { TargetVisible, CoverAvailable, Armed }
+
+  残りの事実はすべて現在のステートで true  -> ゴール判定を通過
+
+プラン（実行順）: Reload -> GotoCover -> AttackFromCover
+合計コスト: 1.5 + 3.0 + AttackFromCover.cost`}
+/>
+
+![ゴールTargetDeadからGotoCoverとReloadを用いた未充足ワールドステート部分ゴールを経て緑色の一致する開始ステートまで右から左へ読む後退探索図。刈り込まれたFlipTableCoverブランチと琥珀色で強調された選択パスを示す](../../../assets/blog/fear-goap/3.webp)
+*図3：ゴールからの後退A\*探索。ノードは未充足事実の集合、エッジはアクションであり、最も安価な有効パスが強調表示されている。*
+
+もし `CoverAvailable` が false であれば `GotoCover` は非合法となり、探索は `FlipTableCover` を試すかこのブランチを諦め、すべて失敗した場合はゴールセレクターが次に最も関連度の高いゴールへフォールバックする。
+
+### 4.3 実行と再計画（Replanning）
+
+プランは固定の約束事ではない。更新のたびにエグゼキュータは*現在*のアクションの事前条件が依然として成り立っているか、また後続ステップが世界の状態変化によって無効化されていないかを確認する。遮蔽として使っていた机の占有者をプレイヤーが倒したり、ドアが塞がれたり、武器を弾き飛ばされたりした場合、プランは破棄され、新しいプランが要求される。FSMに対するGOAPの堅牢性はここに由来する。予期せぬ事態は未処理の遷移ではなく、単なる新しいプランニング問題なのだ。
+
+### 4.4 創発的な分隊行動と、実際に起きていること
+
+有名な「連携している」という効果には2つの要素があり、正確に整理しておく価値がある。
+
+1. **個別のプランナー**がそれぞれ自身の問題を解くこと。
+2. **分隊レベルのレイヤー**が戦術情報を共有し、プレイヤー位置の周囲にスロット方式の割り当てを用いてゴールや役割（たとえば誰が前進し、誰が制圧し、誰が側面攻撃を行うか）を割り当てること。
+
+エージェント同士が交渉するわけではない。分隊レイヤーが各エージェントに*ゴール*を渡し、各エージェントが自身のワールドステートとコストを使ってそこへ至る道筋を自ら計画する。
+
+<CodeBlock
+  showLineNumbers={true}
+  filename="squad.cpp"
+  code={`// 分隊レイヤー：低頻度で実行され、アクションシーケンスではなくゴールを書き込む
+void Squad::assignRoles(const ThreatInfo& t) {
+  auto ranked = rankBySuitability(members, t.position);   // 距離、視線（LOS）、残弾
+  ranked[0].setGoal(Goal::SuppressTarget);                // プレイヤーを拘束
+  ranked[1].setGoal(Goal::FlankTarget);                   // 望む状態: FlankPositionReached
+  for (auto i = 2; i < ranked.size(); ++i)
+    ranked[i].setGoal(Goal::KillTarget);                  // デフォルトの圧力
+}
+
+// エージェント0のプラン: [Reload] -> [FlipTableCover] -> [SuppressFire]
+// エージェント1のプラン: [GotoFlankRoute] -> [MoveAlongRoute] -> [AttackFromCover]
+// エージェント2のプラン: [GotoCover] -> [AttackFromCover]
+//
+// 遭遇戦スクリプトは存在しない。同じ assignRoles() が倉庫でも、
+// 廊下でも、オフィスでも動作する。部屋が異なる事実
+// （机、ルート、遮蔽物）を提供し、それに応じてプランが変わる。`}
+/>
+
+![プレイヤーに対してひっくり返された机、フランク経路、遮蔽物の周囲で独立したアクションプランを持つ3人のエージェントにSuppress、Flank、Killの各ゴールを割り当てる分隊レイヤーを示す俯瞰の戦術フロアプラン](../../../assets/blog/fear-goap/4.webp)
+*図4：分隊の協調。1つの役割割り当てと、独立して計画された3つの行動。机をひっくり返すこと、フランク経路、遮蔽物の選択はスクリプトではなく部屋のデータイベントから生まれる。*
+
+<Alert variant="warning">
+**もう一つの誤解。** 無線のやり取り（「フランク中だ！」「援護しろ！」）は、エージェント同士が会話して一緒に計画を立てているように読める。そうではない。ダイアログはゴールやプランのステップをアナウンスし、*プレイヤー*が状況を把握できるようにするためのナレーションレイヤーである。記号的システムを分かりやすく見せる優れたデザインだが、協調そのものは役割割り当てとエージェントごとのプランニングから生まれている。
+</Alert>
+
+---
+
+## 5. アーキテクチャ上のトレードオフと、なぜ今も重要なのか
+
+### 5.1 GOAPのコスト
+
+| 懸念事項 | 起き得る問題 | 一般的な対策 |
+|---|---|---|
+| **プランニングのオーバーヘッド** | 分岐係数とプランの深さに応じて探索時間が増大し、スパイクがフレームバジェットを吹き飛ばすことがある | 記号的ステートを小さく保つ、プラン長に上限を設ける、複数フレームに分割して計画する（time-slicing）、プランをキャッシュする |
+| **ヒューリスティックの品質** | 弱いヒューリスティックは多くのノードを展開し、許容的でない（inadmissible）ものは準最適（suboptimal）なプランを返す | 未充足の事実を数える；ヒューリスティックではなくコストを調整する |
+| **オーサリングの品質** | 事前条件の詰めが甘かったり効果が抜け落ちていたりすると、不条理なプランが生成される | シンボルの厳格な命名、シンボル集合に対する全アクションのレビュー、プランに対するユニットテスト |
+| **創発行動のデバッグ** | 「なぜあいつはあんな動きをしたのか？」に対する答えが1行のコードには存在しない | 再計画ごとにゴール、プラン、コスト、ワールドステートをログ出力する；エンジン内でプランを可視化する |
+| **再計画のスラッシング（thrash）** | ノイズの多いセンサーが事実を行ったり来たりさせ、エージェントがプランを変更し続ける | センサーにヒステリシスを設ける、プランごとの最小コミット時間を設ける |
+| **デザイナーにとっての予測可能性** | *特定の*演出や展開を保証するのが難しい | 作家性が重要な場面ではスクリプト化された行動や分隊レベルの指令を使う |
+
+### 5.2 スタジオがGOAPを他の構造と組み合わせる理由
+
+- **ビヘイビアツリー（Behavior trees）** は、行動の多くが*条件付きの作り込まれたシーケンス*であり、デザイナーが流れを見て微調整する必要がある場合に適している。多くのチームは刻一刻の実行にBTを使い、上位のゴール選択にプランナー（またはユーティリティシステム）を使う。
+- **階層タスクネットワーク（HTN）** は、盲目的な探索を、複合タスクからサブタスクへの作り込まれた分解に置き換える。探索空間を制約することでプランをより予測可能かつ安価にするが、手作業で作る構造が増えるという代償がある。*Killzone 2* は最もよく知られた出荷済みの例である。
+- **ユーティリティAI（Utility AI）** は選択肢の連続的なスコアリングをうまく扱い、GOAPのゴール関連度ステップに自然に組み込める。
+
+これらは競合というよりも、作り込み（authored）と探索（searched）のスペクトラム上における異なる位置づけである。
+
+### 5.3 まとめ
+
+『F.E.A.R.』から得られる永続的な教訓は「GOAPを使え」ではない。動的な環境で動作するあらゆるシステムに当てはまる原則の集合である。
+
+1. **手順ではなくゴールを宣言する。** 何が真であるべきかを述べ、経路はシステムに見つけさせる。
+2. **行動の単位を疎結合にする。** 共有ステートのみを通じてやり取りするコンポーネントは、互いを変更することなく追加・削除・再組み合わせができる。
+3. **探索は列挙に勝る。** プランナーはあなたが書き留めなかった組み合わせを扱い、ステートグラフはあなたが書いた組み合わせしか扱えない。
+4. **エグゼキュータは単純に保つ。** 知能はプランナーの中にあったため、FSMの状態は3つで十分だった。
+5. **推論を読み取れるようにする。** プランの意図をプレイヤーに（そしてトレースを通じて開発者に）示すことで、隠れたロジックが目に見える機能へと変わる。
+
+現代のシューターは概ね、より良いアニメーション、より良いナビメッシュ、より多くのコンテンツを備えている。彼らに欠けていることが多いのは、予期せぬ状況を通常のプランニング入力として扱うアーキテクチャだ。グラフィックではなく、それこそが2005年の廊下での銃撃戦が今も賢く感じられる理由である。
+
+---
+
+## 参考文献・関連資料
+
+- **Jeff Orkin (GDC 2006).** <a href="https://www.gamedevs.org/uploads/three-states-plan-ai-of-fear.pdf" target="_blank" rel="noopener noreferrer">*Three States and a Plan: The A.I. of F.E.A.R.*</a>. 3状態エグゼキュータ、ゴールとアクションの構造、およびプランナー統合に関する主要ソース。
+- **Jeff Orkin.** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Goal-Oriented Action Planning (GOAP) resource page*</a>. 『F.E.A.R.』およびそれ以降のプロジェクトにおけるGOAPに関する論文・スライド・記事のまとめ。
+- **Jeff Orkin (2004).** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Symbolic Representation of Game World State: Toward Real-Time Planning in Games*</a>. AAAI Challenges in Game AIワークショップ；コンパクトな記号的ワールドステートの論拠。
+- **Jeff Orkin (2003).** <a href="https://alumni.media.mit.edu/~jorkin/goap.html" target="_blank" rel="noopener noreferrer">*Applying Goal-Oriented Action Planning to Games*</a>. *AI Game Programming Wisdom 2*（Charles River Media）所収；プランナー設計と分隊レイヤーを解説。
+- **Hart, Nilsson & Raphael (1968).** <a href="https://doi.org/10.1109/TSSC.1968.300136" target="_blank" rel="noopener noreferrer">*A Formal Basis for the Heuristic Determination of Minimum Cost Paths*</a>. A*の原論文（IEEE Transactions on Systems Science and Cybernetics）。
+- **Fikes & Nilsson (1971).** <a href="https://doi.org/10.1016/0004-3702(71)90010-5" target="_blank" rel="noopener noreferrer">*STRIPS: A New Approach to the Application of Theorem Proving to Problem Solving*</a>. GOAPが受け継ぐ事前条件／効果アクションモデルの原点。
+- **Erol, Hendler & Nau (1994).** <a href="https://aaai.org/papers/01123-aaai94-173-htn-planning-complexity-and-expressivity/" target="_blank" rel="noopener noreferrer">*HTN Planning: Complexity and Expressivity*</a>. AAAI-94プロシーディングス；階層タスクネットワークプランニングの形式的背景。
+- **Champandard, Straatman & Verweij (2009).** <a href="https://www.guerrilla-games.com/read/killzone-2-multiplayer-bots" target="_blank" rel="noopener noreferrer">*Killzone 2 Multiplayer Bots*</a>. Game AI Conference / Guerrilla Games；出荷済みシューターにおいてGuerrillaが階層タスクネットワーク（HTN）プランニングをどのように適用したかの解説。
+- **Isla (2005).** <a href="https://www.gdcvault.com/" target="_blank" rel="noopener noreferrer">*Handling Complexity in the Halo 2 AI*</a>. GDC；同時代のビヘイビアツリーによる対比事例。GDC Vaultで該当講演を検索できる。
+
+---
+
+## 技術用語集
+
+| 用語 | 定義 |
+|---|---|
+| **A\*探索（A\* search）** | ノードを `f = g + h`（これまでのコストとゴールまでのヒューリスティック推定値の合計）で順序付ける最良優先グラフ探索。 |
+| **アクション（Action）** | 事前条件、効果、コストによって定義されるアトミックな行動。 |
+| **ビヘイビアツリー（Behavior tree / BT）** | 行動を選択するために毎ティック評価される制御ノードとタスクノードの木構造；作り込まれたシーケンスに適する。 |
+| **分岐係数（Branching factor）** | 探索ノードあたりの後続ノードの平均数；プランニングコストの主な要因。 |
+| **コスト（Cost）** | 有効な選択肢の中からプランナーを誘導するアクション上のスカラー重み。 |
+| **効果（Effect）** | アクションが完了したときにワールドステートに加える変化。 |
+| **FSM（有限状態機械 / finite state machine）** | 固定された状態の集合と、それらの間の明示的な遷移からなるモデル。 |
+| **GOAP** | Goal-Oriented Action Planning：ゴールを選び、それを達成するアクションシーケンスを探索する手法。 |
+| **ゴール（Goal）** | エージェントに真であってほしいワールドステート事実の部分的な割り当てと、関連度スコア。 |
+| **ヒューリスティック（Heuristic）** | 探索を絞り込むために使われる、ゴールまでの残余コストの推定値。 |
+| **HTN** | Hierarchical Task Network：作り込まれたメソッドによって複合タスクをサブタスクへ分解して計画する手法。 |
+| **事前条件（Precondition）** | アクションを実行する前に成り立っていなければならないワールドステート条件。 |
+| **後退探索（Regressive search）** | ゴールから後ろ向きに計画し、未充足の事実をそれを達成するアクションの事前条件で置き換える手法。 |
+| **関連度（Relevance）** | 現在どのゴールを追求するかを決める、コンテキスト依存のスコア。 |
+| **再計画（Replanning）** | 実行によってプランが無効化されたときに破棄し、再探索すること。 |
+| **スマートオブジェクト（Smart object）** | エージェントがどのように相互作用するかのアニメーションとロジックを持つワールド上のオブジェクト（例：ひっくり返せる机）。 |
+| **STRIPS** | 事前条件と効果を用いる1971年のプランニング形式体系；GOAPのアクションモデルの祖先。 |
+| **ユーティリティAI（Utility AI）** | 連続関数で選択肢をスコアリングし、最高スコアのものを選ぶ意思決定アプローチ。 |
+| **ワールドステート（World state）** | 現在の状況に対するエージェントの見方を表す、コンパクトで記号的な事実の集合。 |
